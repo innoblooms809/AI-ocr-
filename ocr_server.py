@@ -18,6 +18,11 @@ What a page goes through:
      page that comes back empty is read again without the contrast boost.
   7. combined_markdown joins pages with "--- Page N ---" lines, so the evaluator knows
      where each answer is and an answer running onto the next page stays together.
+  8. Each page also keeps its layout blocks (schema "viaexam.ocr/v1", ocr_layout.py): what each
+     block is (text, math, chemistry, table, drawing, header…), where it is on the upright page,
+     its text, and the words the model read with low confidence (ocr_confidence.py) — so the
+     evaluator crops drawings, never takes the OCR's description of a drawing for the student's
+     writing, and sends answers built on guessed numbers to a teacher.
 
 Production guards: INTERNAL_API_TOKEN (X-Internal-Token header), at most
 OCR_MAX_CONCURRENT documents at once and OCR_MAX_WAITING queued (else 503 +
@@ -119,6 +124,9 @@ import langsmith_tracing as lst  # noqa: E402
 lst.configure("ocr-server", "3.1.0")
 # Per-document figures (pages, tokens, time, GPU) for the AI server's dashboard: GET /telemetry/documents.
 import ocr_telemetry as ot  # noqa: E402
+# Layout blocks of each page and the words the model guessed (pure Python / a logits processor).
+import ocr_layout as layout  # noqa: E402
+import ocr_confidence as oc  # noqa: E402
 
 # ─── Suppress noisy warnings ──────────────────────────────────────────────────
 warnings.filterwarnings("ignore", message=".*processor_kwargs.*")
@@ -204,7 +212,50 @@ FALLBACK_HF = "datalab-to/chandra-ocr-2"
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 PDF_EXTENSION    = ".pdf"
 
-IS_GPU = torch.cuda.is_available()
+def use_gpu(setting: Optional[str], name: str = "OCR_DEVICE") -> bool:
+    """Where Chandra runs, from the device setting (OCR_DEVICE here; the evaluator reads EVAL_DEVICE
+    the same way). Switch by setting it before the server starts (or in .env.local):
+      auto (default)  the GPU when this PyTorch can use one, otherwise the CPU;
+      cpu             the CPU, even on a machine with a GPU;
+      gpu             the GPU, or stop at startup and say why: a GPU setup left on the CPU would read
+                      many times slower without anyone noticing."""
+    choice = (setting or "").strip().lower() or "auto"
+    if choice not in ("auto", "cpu", "gpu", "cuda"):
+        raise RuntimeError(f"{name}={setting!r} is not a device: use auto, cpu or gpu.")
+    if choice == "cpu":
+        return False
+    if torch.cuda.is_available():
+        return True
+    if not (torch.version.cuda or getattr(torch.version, "hip", None)):
+        why = f"this PyTorch ({torch.__version__}) is a CPU-only build: install the CUDA build into this Python"
+    else:
+        why = "PyTorch has CUDA but sees no GPU: check the NVIDIA driver (nvidia-smi) and CUDA_VISIBLE_DEVICES"
+    if choice == "auto":
+        import shutil
+        if shutil.which("nvidia-smi"):          # a GPU is installed, but this Python cannot use it
+            logger.warning(f"Running on the CPU although an NVIDIA GPU is installed: {why}.")
+        return False
+    raise RuntimeError(f"{name}=gpu, but {why}. Or start with {name}=cpu or auto.")
+
+
+OCR_DEVICE = (os.getenv("OCR_DEVICE") or "").strip().lower() or "auto"
+IS_GPU = use_gpu(OCR_DEVICE)
+logger.info(f"Device: {'GPU' if IS_GPU else 'CPU'} (OCR_DEVICE={OCR_DEVICE})")
+
+
+def _pages_follow_the_model(model: Any) -> None:
+    """Chandra's generate_hf puts each page where the model is, unless its own TORCH_DEVICE setting
+    says otherwise. A TORCH_DEVICE of the other kind (cuda with the model on the CPU, or the reverse)
+    would stop the first page with a device mismatch, so OCR_DEVICE decides and it is set aside."""
+    try:
+        from chandra.settings import settings as chandra_settings
+    except ImportError:
+        return
+    wanted = str(getattr(chandra_settings, "TORCH_DEVICE", None) or "").strip().lower()
+    if wanted and wanted.startswith("cuda") != str(model.device).startswith("cuda"):
+        logger.warning(f"TORCH_DEVICE={wanted} (Chandra's own setting) is set aside: the model runs on "
+                       f"{model.device} (OCR_DEVICE={OCR_DEVICE}).")
+        chandra_settings.TORCH_DEVICE = None
 
 
 def _env_int(name: str, default: int) -> int:
@@ -216,9 +267,12 @@ def _env_int(name: str, default: int) -> int:
 
 # Batch size: 8 pages per CUDA batch (GPU) | 1 page per CPU pass (avoids padding & L3 thrashing)
 OCR_BATCH_SIZE = _env_int("OCR_BATCH_SIZE", 8 if IS_GPU else 1)
-# Longest side a page is sent at. Chandra resizes to at most 3072×2048 itself and is made
-# for pages at least 1536 px; 2048 keeps handwriting legible. CPU: smaller, for speed.
-OCR_MAX_DIM = _env_int("OCR_MAX_DIM", 2048 if IS_GPU else 1280)
+# Longest side a page is sent at: the same on the CPU and the GPU, so a sheet reads the same on both.
+# Chandra resizes to at most 3072×2048 itself and is made for pages of at least 1536 px; 2048 keeps
+# handwriting and small exponents legible. 1280 (the old CPU value) kept less detail than a 150 DPI
+# scan holds, and exponents were guessed (Physics Final, Dec 2026). On the CPU 2048 takes about a
+# minute more per page; OCR_MAX_DIM=1280 is faster and reads less.
+OCR_MAX_DIM = _env_int("OCR_MAX_DIM", 2048)
 # Output budget per page. A dense handwritten page in markdown easily passes 1536 tokens
 # (the old limit), which cut answers off mid-page. Chandra's own default is 12384.
 OCR_MAX_OUTPUT_TOKENS = _env_int("OCR_MAX_OUTPUT_TOKENS", 6144 if IS_GPU else 3072)
@@ -232,6 +286,13 @@ OCR_MAX_CONCURRENT = max(1, _env_int("OCR_MAX_CONCURRENT", 2 if IS_GPU else 1))
 OCR_MAX_WAITING = max(0, _env_int("OCR_MAX_WAITING", 8))
 INTERNAL_API_TOKEN = os.getenv("INTERNAL_API_TOKEN", "").strip()
 OPEN_PATHS = {"/health", "/ready"}
+# The model's confidence in each token it writes (greedy decoding: the top token's probability).
+# Words with a token under OCR_UNSURE_BELOW are listed as "unsure" on their block.
+OCR_TOKEN_CONFIDENCE = os.getenv("OCR_TOKEN_CONFIDENCE", "true").lower() != "false"
+try:
+    OCR_UNSURE_BELOW = min(max(float(os.getenv("OCR_UNSURE_BELOW", "0.5")), 0.0), 1.0)
+except ValueError:
+    OCR_UNSURE_BELOW = 0.5
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -434,6 +495,7 @@ def load_model() -> None:
             device_map=device_map,
         )
         model.eval()
+        _pages_follow_the_model(model)
         processor = AutoProcessor.from_pretrained(model_path)
         processor.tokenizer.padding_side = "left"
         # Attach processor to model so chandra generate_hf can find it
@@ -513,30 +575,77 @@ def _instrument_model(model: Any) -> None:
         t0 = time.time()
         if kwargs.get("streamer") is None:
             kwargs["streamer"] = clock
+        recorder = _add_recorder(kwargs)
         try:
             out = original(*args, **kwargs)
         except ValueError as e:
             if "streamer" not in str(e) or kwargs.get("streamer") is not clock:
                 raise
             kwargs.pop("streamer")                 # a transformers build that refuses a streamer here
+            recorder = _add_recorder(kwargs, replace=recorder)
             out = original(*args, **kwargs)
-        _gen_stats.last = {"rows": rows, "started": t0, "first": clock.first}
+        _gen_stats.last = {"rows": rows, "started": t0, "first": clock.first,
+                           "confidence": _confidence_rows(recorder, out, kwargs)}
         return out
 
     generate._viaexam_measured = True  # type: ignore[attr-defined]
     model.generate = generate
 
 
+def _add_recorder(kwargs: Dict[str, Any], replace: Optional[Any] = None) -> Optional[Any]:
+    """A TopTokenRecorder added to this generate call's logits processors (OCR_TOKEN_CONFIDENCE)."""
+    if not OCR_TOKEN_CONFIDENCE:
+        return None
+    try:
+        from transformers import LogitsProcessorList
+        others = [p for p in (kwargs.get("logits_processor") or []) if p is not replace]
+        recorder = oc.TopTokenRecorder()
+        kwargs["logits_processor"] = LogitsProcessorList([*others, recorder])
+        return recorder
+    except Exception as e:
+        logger.warning(f"  OCR confidence not recorded: {e}")
+        return None
+
+
+def _confidence_rows(recorder: Optional[Any], out: Any, kwargs: Dict[str, Any]) -> Optional[List[Any]]:
+    """Per page of the batch: (token ids, probability of each), or None. Never raises."""
+    if recorder is None:
+        return None
+    try:
+        sequences = out if torch.is_tensor(out) else out.sequences
+        eos = kwargs.get("eos_token_id")
+        stops = list(eos) if isinstance(eos, (list, tuple)) else [eos]
+        tokenizer = getattr(getattr(_model, "processor", None), "tokenizer", None)
+        stops.append(getattr(tokenizer, "pad_token_id", None))
+        return recorder.rows(sequences, int(kwargs["input_ids"].shape[1]), stops)
+    except Exception as e:
+        logger.warning(f"  OCR confidence not read: {e}")
+        return None
+
+
+def _unsure_spans(raw: str, row: Optional[Any]) -> List[Tuple[int, int, float]]:
+    """The low-confidence character spans of one page's raw output ([] when unknown)."""
+    if not row or not raw or _model is None:
+        return []
+    try:
+        ids, probs = row
+        return oc.low_confidence_spans(_model.processor.tokenizer, ids, probs, OCR_UNSURE_BELOW, raw)
+    except Exception as e:
+        logger.warning(f"  OCR confidence could not be placed in the text: {e}")
+        return []
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Batch OCR inference
 # ─────────────────────────────────────────────────────────────────────────────
 def _generate(images: List[Image.Image], max_tokens: int, pages: Optional[List[int]] = None,
-              reason: str = "read") -> List[Tuple[str, int]]:
-    """(raw output, tokens used) per image, in mini-batches, one model call at a time.
-    `pages` (page numbers) and `reason` only label the batches in LangSmith."""
+              reason: str = "read") -> List[Tuple[str, int, List[Tuple[int, int, float]]]]:
+    """(raw output, tokens used, low-confidence spans of the raw output) per image, in
+    mini-batches, one model call at a time. `pages` (page numbers) and `reason` only label the
+    batches in LangSmith."""
     batch = [BatchInputItem(image=img, prompt_type="ocr_layout") for img in images]
     pages = pages or list(range(1, len(images) + 1))
-    out: List[Tuple[str, int]] = []
+    out: List[Tuple[str, int, List[Tuple[int, int, float]]]] = []
     total_batches = (len(batch) + OCR_BATCH_SIZE - 1) // OCR_BATCH_SIZE
     for i in range(0, len(batch), OCR_BATCH_SIZE):
         sub = batch[i : i + OCR_BATCH_SIZE]
@@ -565,7 +674,11 @@ def _generate(images: List[Image.Image], max_tokens: int, pages: Optional[List[i
             _trace_batch(sub, sub_results, pages[i : i + OCR_BATCH_SIZE], b_idx, total_batches, max_tokens,
                          reason, t_wait, t_gen, time.time(), error, peak, stats)
         logger.info(f"     ✓ batch {b_idx} done in {time.perf_counter() - t_start:.2f}s")
-        out.extend((r.raw or "", int(getattr(r, "token_count", 0) or 0)) for r in sub_results)
+        confidence = (stats or {}).get("confidence") or []
+        for k, r in enumerate(sub_results):
+            raw = r.raw or ""
+            out.append((raw, int(getattr(r, "token_count", 0) or 0),
+                        _unsure_spans(raw, confidence[k] if k < len(confidence) else None)))
     return out
 
 
@@ -612,9 +725,21 @@ def _trace_batch(sub: List[Any], results: List[Any], pages: List[int], b_idx: in
     )
 
 
+def _upright_size(img: Image.Image) -> Tuple[int, int]:
+    """The page's size as it is read: after its EXIF turn (a phone photo taken sideways)."""
+    w, h = img.size
+    try:
+        if img.getexif().get(0x0112, 1) in (5, 6, 7, 8):
+            return h, w
+    except Exception:
+        pass
+    return w, h
+
+
 def run_batch_ocr(images: List[Image.Image]) -> List[Dict[str, Any]]:
     """
-    OCR every page → [{markdown, blank, rotation, retried, truncated}] in page order.
+    OCR every page → [{markdown, raw, unsure, upright_size, blank, rotation, retried, truncated}]
+    in page order (raw: the model's layout HTML; unsure: its low-confidence spans).
 
     Pipeline:
       1. Parallel conditioning (deskew, resize, contrast) on the I/O executor
@@ -637,8 +762,9 @@ def run_batch_ocr(images: List[Image.Image]) -> List[Dict[str, Any]]:
         ot.step("condition", time.time() - t_step, t_step)
         span.end(outputs={"rotated": {str(i + 1): rot for i, (_, rot) in enumerate(conditioned) if rot}})
     pages: List[Dict[str, Any]] = [
-        {"markdown": "", "blank": False, "rotation": rot, "retried": False, "truncated": False}
-        for _, rot in conditioned
+        {"markdown": "", "raw": "", "unsure": [], "upright_size": _upright_size(original),
+         "blank": False, "rotation": rot, "retried": False, "truncated": False}
+        for original, (_, rot) in zip(images, conditioned)
     ]
     todo = []
     for idx, (img, _) in enumerate(conditioned):
@@ -651,8 +777,8 @@ def run_batch_ocr(images: List[Image.Image]) -> List[Dict[str, Any]]:
         return pages
 
     outputs = _generate([conditioned[i][0] for i in todo], OCR_MAX_OUTPUT_TOKENS, pages=[i + 1 for i in todo])
-    for idx, (raw, tokens) in zip(todo, outputs):
-        pages[idx]["markdown"] = parse_markdown(raw) if raw else ""
+    for idx, (raw, tokens, spans) in zip(todo, outputs):
+        pages[idx].update(markdown=parse_markdown(raw) if raw else "", raw=raw, unsure=spans)
         pages[idx]["truncated"] = tokens >= OCR_MAX_OUTPUT_TOKENS - 2
 
     # Second chances, one page at a time (rare, so no batching needed).
@@ -660,18 +786,18 @@ def run_batch_ocr(images: List[Image.Image]) -> List[Dict[str, Any]]:
         page = pages[idx]
         if page["truncated"] and OCR_MAX_OUTPUT_TOKENS_RETRY > OCR_MAX_OUTPUT_TOKENS:
             logger.warning(f"  ✂️  Page {idx + 1} hit the {OCR_MAX_OUTPUT_TOKENS}-token limit — reading it again")
-            raw, tokens = _generate([conditioned[idx][0]], OCR_MAX_OUTPUT_TOKENS_RETRY, pages=[idx + 1],
-                                    reason="re-read cut-off page")[0]
+            raw, tokens, spans = _generate([conditioned[idx][0]], OCR_MAX_OUTPUT_TOKENS_RETRY, pages=[idx + 1],
+                                           reason="re-read cut-off page")[0]
             if raw:
-                page["markdown"] = parse_markdown(raw)
+                page.update(markdown=parse_markdown(raw), raw=raw, unsure=spans)
                 page["truncated"] = tokens >= OCR_MAX_OUTPUT_TOKENS_RETRY - 2
             page["retried"] = True
         elif len(page["markdown"].strip()) < 5:
             logger.warning(f"  🔁 Page {idx + 1} came back empty — reading it again without contrast boost")
             plain, _ = _preprocess_single(images[idx], OCR_MAX_DIM, enhance=False)
-            raw, _ = _generate([plain], OCR_MAX_OUTPUT_TOKENS, pages=[idx + 1], reason="re-read empty page")[0]
+            raw, _, spans = _generate([plain], OCR_MAX_OUTPUT_TOKENS, pages=[idx + 1], reason="re-read empty page")[0]
             if raw:
-                page["markdown"] = parse_markdown(raw)
+                page.update(markdown=parse_markdown(raw), raw=raw, unsure=spans)
             page["retried"] = True
     return pages
 
@@ -790,9 +916,15 @@ class PageOCR(BaseModel):
     rotation:   float = 0.0     # degrees the page was turned to straighten it
     retried:    bool = False    # read a second time (cut off, or empty the first time)
     truncated:  bool = False    # still longer than the token budget: the end may be missing
+    width:      int = 0         # the upright page in pixels, as rendered / photographed
+    height:     int = 0
+    # Layout blocks in reading order (ocr_layout.Block.to_dict): kind, label, bbox (0–1000 on the
+    # upright page), text, description (drawings), unsure (words the model guessed).
+    blocks:     List[Dict[str, Any]] = Field(default_factory=list)
 
 
 class OCROutputResponse(BaseModel):
+    schema_version:            str = layout.SCHEMA
     status:                    str
     filename:                  str
     total_pages:               int
@@ -808,6 +940,18 @@ class OCROutputResponse(BaseModel):
 # ─────────────────────────────────────────────────────────────────────────────
 # Helpers
 # ─────────────────────────────────────────────────────────────────────────────
+def _blocks(res: Dict[str, Any], page: int) -> List[Dict[str, Any]]:
+    """One page's layout blocks for the response ([] when its layout could not be read)."""
+    if res.get("blank") or not res.get("raw"):
+        return []
+    try:
+        return [b.to_dict() for b in layout.page_blocks(res["raw"], res.get("rotation") or 0.0,
+                                                        res.get("upright_size"), res.get("unsure") or [])]
+    except Exception as e:
+        logger.warning(f"  Page {page}: layout blocks could not be read ({e}); the markdown is unaffected")
+        return []
+
+
 def extract_structures(text: str) -> Dict[str, List[str]]:
     tables   = re.findall(r"(\|.*\|?\n\|[-:| ]*\|?\n(?:\|.*\|?\n)+)", text)
     formulas = re.findall(r"(\$\$[\s\S]*?\$\$|\$.*?\$)", text)
@@ -840,6 +984,7 @@ async def health():
         "model":           "Chandra OCR-2",
         "version":         "3.1.0",
         "device":          "CUDA" if IS_GPU else "CPU",
+        "device_setting":  OCR_DEVICE,          # auto | cpu | gpu (OCR_DEVICE)
         "pytorch_version": torch.__version__,
         "cpu": {
             "logical_threads":       CPU_LOGICAL,
@@ -869,7 +1014,8 @@ async def telemetry_documents(limit: int = 50):
         d["trace_url"] = lst.trace_url(d.get("trace_id") or "")
     return {
         "server": {"service": "ocr-server", "version": "3.1.0", "model": "Chandra OCR-2",
-                   "device": "cuda" if IS_GPU else "cpu", "model_loaded": _model is not None,
+                   "device": "cuda" if IS_GPU else "cpu", "device_setting": OCR_DEVICE,
+                   "model_loaded": _model is not None,
                    "batch_size": OCR_BATCH_SIZE, "max_side_px": OCR_MAX_DIM, "max_tokens_per_page": OCR_MAX_OUTPUT_TOKENS,
                    "retry_max_tokens": OCR_MAX_OUTPUT_TOKENS_RETRY, "pdf_dpi": OCR_PDF_DPI, "max_pages": OCR_MAX_PAGES,
                    "documents": dict(_inflight), "gpu_cost_per_hour": ot.GPU_COST_PER_HOUR,
@@ -975,11 +1121,16 @@ async def _read_document(file: UploadFile, request: Optional[Request] = None) ->
                 warnings_out.append(f"Page {idx + 1} is very long; its end may be missing.")
             if not res["blank"] and not md.strip():
                 warnings_out.append(f"Page {idx + 1}: no text could be read.")
+            size = res.get("upright_size") or images[idx].size
             pages.append(PageOCR(page=idx + 1, markdown=md, confidence=conf, blank=res["blank"],
-                                 rotation=res["rotation"], retried=res["retried"], truncated=res["truncated"]))
+                                 rotation=res["rotation"], retried=res["retried"], truncated=res["truncated"],
+                                 width=int(size[0]), height=int(size[1]), blocks=_blocks(res, idx + 1)))
 
         combined = combine_pages(pages)
         structs  = extract_structures(combined)
+        unsure = sum(len(b.get("unsure") or []) for pg in pages for b in pg.blocks)
+        if unsure:
+            logger.info(f"  🤔 {unsure} word(s) read with low confidence (p < {OCR_UNSURE_BELOW})")
         elapsed  = round(time.time() - start, 2)
         avg_conf = round(sum(confidences) / len(confidences), 2) if confidences else 1.0
         ot.finish([pg.model_dump() for pg in pages], len(combined), avg_conf, warnings_out)

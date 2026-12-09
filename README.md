@@ -14,6 +14,8 @@ Includes:
 AI-OCR/
 │
 ├── ocr_server.py                  # Main OCR server (Chandra OCR-2)
+├── ocr_layout.py                  # Layout blocks of each page (viaexam.ocr/v1)
+├── ocr_confidence.py              # Which words the model guessed (token probabilities)
 ├── run_production.py              # Production launcher (uvicorn, 1 worker)
 ├── run_production.ps1             # Windows launcher (sets Intel MKL/OMP env vars)
 │
@@ -40,6 +42,7 @@ AI-OCR/
 │
 ├── tests/
 │   ├── test_ocr_server.py
+│   ├── test_ocr_layout.py
 │   └── test_model_inference.py
 │
 ├── requirements.txt
@@ -61,10 +64,14 @@ AI-OCR/
    pip install -r requirements.txt
    ```
 
-3. **Check `.env`**:
-   - `DEFAULT_MODEL_NAME=chandra`
-   - `DEFAULT_MODEL_PATH=models/chandra-ocr-2`
-   - `DEVICE=cuda` (or `cpu` without a GPU)
+3. **Choose the device** with `OCR_DEVICE`, set before the server starts (or in `.env.local`):
+   - `auto` (default): the GPU when this PyTorch can use one, otherwise the CPU
+   - `cpu`: the CPU, even on a machine with a GPU
+   - `gpu`: the GPU. The server stops at startup and says why when it cannot have one. A GPU needs
+     the CUDA build of PyTorch in the Python that runs the server, for example
+     `pip install torch torchvision --index-url https://download.pytorch.org/whl/cu130`.
+
+   `GET /health` shows `device` (the one in use) and `device_setting`. An old `DEVICE=` line does nothing.
 
 ---
 
@@ -102,8 +109,34 @@ If `INTERNAL_API_TOKEN` is set, also send `-H "X-Internal-Token: <token>"`.
 
 ---
 
+## 📤 Response (`schema_version: "viaexam.ocr/v1"`)
+
+`combined_markdown` is the whole document as text, with a `--- Page N ---` line before each page.
+
+Each entry of `pages` also has the page's **layout blocks**, in reading order (built by `ocr_layout.py`):
+
+```json
+{"page": 2, "width": 1654, "height": 2339, "truncated": false, "blocks": [
+  {"kind": "text", "label": "Text", "bbox": [70, 100, 930, 160],
+   "text": "Q19) b) i) R = E/I − r = $2/0.5 - 3 = 4\\,\\Omega$",
+   "unsure": [{"text": "2/0.5", "p": 0.31}]},
+  {"kind": "drawing", "label": "Diagram", "bbox": [100, 180, 600, 420], "text": "",
+   "description": "A cell of emf E in series with R"}
+]}
+```
+
+- **`kind`**: one of `text`, `heading`, `math`, `chemistry`, `table`, `drawing`, `header` or `footer`. `label` is Chandra's own label (Text, Equation-Block, Diagram, Image…).
+- **`bbox`**: `[x0, y0, x1, y1]` on a 0–1000 grid of the *upright* page. That is the page as rendered from the PDF or photographed, after its EXIF rotation and before the server's deskew. A caller can cut the block from its own render of the page at any resolution.
+- **`text`**: the block's markdown, the same text `combined_markdown` has for it.
+- **`description`** (drawings only): what the OCR model wrote for the drawing, i.e. its caption, alt text and the labels it read. These are the OCR model's words, never the student's, so a drawing's `text` is empty.
+- **`unsure`**: the words and numbers the model read with low confidence, meaning its guesses at unclear writing. `p` is the model's probability for the least sure token. This needs `OCR_TOKEN_CONFIDENCE` (default `true`). A word is listed when one of its tokens is under `OCR_UNSURE_BELOW` (default `0.5`). Tune that threshold on real sheets.
+
+The AI evaluator takes this whole response as `studentOcr` (`/v1/evaluate`) or `student_ocr` (`/evaluate-text`). It builds the student's text from the blocks, using a drawing's position, never its description. It cuts each drawing out by its `bbox` for the diagram marking. When marks are taken off a calculation, it sends any answer whose numbers were guessed to a teacher.
+
+---
+
 ## 🧪 Tests
 
 ```powershell
-.\venv\Scripts\python.exe -m pytest tests/test_ocr_server.py
+.\venv\Scripts\python.exe -m pytest tests/test_ocr_server.py tests/test_ocr_layout.py
 ```
