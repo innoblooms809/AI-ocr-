@@ -64,7 +64,7 @@ AI-OCR/
    pip install -r requirements.txt
    ```
 
-3. **Choose the device** with `OCR_DEVICE`, set before the server starts (or in `.env.local`):
+3. **Choose the device** with `OCR_DEVICE`, set before the server starts (or in `.env`). Keep secrets in the process environment because Git tracks `.env`.
    - `auto` (default): the GPU when this PyTorch can use one, otherwise the CPU
    - `cpu`: the CPU, even on a machine with a GPU
    - `gpu`: the GPU. The server stops at startup and says why when it cannot have one. A GPU needs

@@ -44,10 +44,5 @@ model_cache/
 logs/
 *.log
 
-# Environment variables
-.env
+# Shared .env contains only non-secret OCR settings. Ignore private variants.
 .env.*
-
-# Local secrets (LangSmith key etc.) — never commit
-.env.local
-!.env.defaults

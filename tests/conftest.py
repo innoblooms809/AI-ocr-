@@ -1,6 +1,6 @@
 """Test settings: test runs send no LangSmith traces.
 
-.env.local turns tracing on for the real server. ocr_server never lets .env.local override a
+ocr_server never lets .env override a
 variable that is already set, so the values set here (before any test imports it) win.
 """
 import os

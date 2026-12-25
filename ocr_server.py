@@ -53,7 +53,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 
 def _load_local_env(path: str) -> None:
-    """KEY=VALUE lines of the git-ignored .env.local (secrets such as the LangSmith key) into the
+    """KEY=VALUE lines of the shared .env into the
     environment; a variable already set in the real environment wins. Read before langsmith loads."""
     try:
         with open(path, encoding="utf-8") as f:
@@ -71,9 +71,7 @@ def _load_local_env(path: str) -> None:
         print(f"[ocr_server] Could not read {path}: {e}", file=sys.stderr)
 
 
-# Process environment wins, followed by private overrides and shared defaults.
-for _config_file in (".env.local", ".env.defaults"):
-    _load_local_env(os.path.join(os.path.dirname(os.path.abspath(__file__)), _config_file))
+_load_local_env(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 
 # ─────────────────────────────────────────────────────────────────────────────
 # STEP 1: Intel MKL / OpenMP / KMP tuning — MUST be set BEFORE torch import
@@ -120,7 +118,7 @@ PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-# LangSmith traces: off unless LANGSMITH_TRACING=true and LANGSMITH_API_KEY are set (.env.local).
+# LangSmith traces: off unless LANGSMITH_TRACING=true and LANGSMITH_API_KEY are set in the process environment.
 # The same module as the AI evaluator's; both report to one agent, told apart by `service`.
 import langsmith_tracing as lst  # noqa: E402
 lst.configure("ocr-server", "3.1.0")
@@ -216,7 +214,7 @@ PDF_EXTENSION    = ".pdf"
 
 def use_gpu(setting: Optional[str], name: str = "OCR_DEVICE") -> bool:
     """Where Chandra runs, from the device setting (OCR_DEVICE here; the evaluator reads EVAL_DEVICE
-    the same way). Switch by setting it before the server starts (or in .env.local):
+    the same way). Switch by setting it before the server starts (or in .env):
       auto (default)  the GPU when this PyTorch can use one, otherwise the CPU;
       cpu             the CPU, even on a machine with a GPU;
       gpu             the GPU, or stop at startup and say why: a GPU setup left on the CPU would read
