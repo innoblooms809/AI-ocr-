@@ -71,7 +71,9 @@ def _load_local_env(path: str) -> None:
         print(f"[ocr_server] Could not read {path}: {e}", file=sys.stderr)
 
 
-_load_local_env(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env.local"))
+# Process environment wins, followed by private overrides and shared defaults.
+for _config_file in (".env.local", ".env.defaults"):
+    _load_local_env(os.path.join(os.path.dirname(os.path.abspath(__file__)), _config_file))
 
 # ─────────────────────────────────────────────────────────────────────────────
 # STEP 1: Intel MKL / OpenMP / KMP tuning — MUST be set BEFORE torch import
@@ -265,24 +267,24 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _page_setting(name: str, cpu: int, gpu: int) -> int:
+    prefix, fallback = ("OCR_GPU_", gpu) if IS_GPU else ("OCR_CPU_", cpu)
+    default = _env_int(prefix + name, fallback)
+    return _env_int("OCR_" + name, default)
+
+
 # Batch size: 8 pages per CUDA batch (GPU) | 1 page per CPU pass (avoids padding & L3 thrashing)
-OCR_BATCH_SIZE = _env_int("OCR_BATCH_SIZE", 8 if IS_GPU else 1)
-# Longest side a page is sent at: the same on the CPU and the GPU, so a sheet reads the same on both.
-# Chandra resizes to at most 3072×2048 itself and is made for pages of at least 1536 px; 2048 keeps
-# handwriting and small exponents legible. 1280 (the old CPU value) kept less detail than a 150 DPI
-# scan holds, and exponents were guessed (Physics Final, Dec 2026). On the CPU 2048 takes about a
-# minute more per page; OCR_MAX_DIM=1280 is faster and reads less.
-OCR_MAX_DIM = _env_int("OCR_MAX_DIM", 2048)
-# Output budget per page. A dense handwritten page in markdown easily passes 1536 tokens
-# (the old limit), which cut answers off mid-page. Chandra's own default is 12384.
-OCR_MAX_OUTPUT_TOKENS = _env_int("OCR_MAX_OUTPUT_TOKENS", 6144 if IS_GPU else 3072)
-OCR_MAX_OUTPUT_TOKENS_RETRY = _env_int("OCR_MAX_OUTPUT_TOKENS_RETRY", 12288)
-OCR_PDF_DPI = _env_int("OCR_PDF_DPI", 200)
+OCR_BATCH_SIZE = max(1, _page_setting("BATCH_SIZE", cpu=1, gpu=8))
+# Reduce CPU image cost while retaining detail for handwriting. Dense pages get one bounded retry.
+OCR_MAX_DIM = _page_setting("MAX_DIM", cpu=1536, gpu=2048)
+OCR_MAX_OUTPUT_TOKENS = _page_setting("MAX_OUTPUT_TOKENS", cpu=1536, gpu=6144)
+OCR_MAX_OUTPUT_TOKENS_RETRY = _page_setting("MAX_OUTPUT_TOKENS_RETRY", cpu=2048, gpu=6144)
+OCR_PDF_DPI = _page_setting("PDF_DPI", cpu=200, gpu=200)
 OCR_DESKEW = os.getenv("OCR_DESKEW", "true").lower() != "false"
 OCR_MAX_FILE_BYTES = int(float(os.getenv("OCR_MAX_FILE_MB", "30")) * 1024 * 1024)
 OCR_MAX_PAGES = _env_int("OCR_MAX_PAGES", 40)
 # Back-pressure: documents read at once, and how many more may wait (then 503 + Retry-After).
-OCR_MAX_CONCURRENT = max(1, _env_int("OCR_MAX_CONCURRENT", 2 if IS_GPU else 1))
+OCR_MAX_CONCURRENT = max(1, _page_setting("MAX_CONCURRENT", cpu=1, gpu=2))
 OCR_MAX_WAITING = max(0, _env_int("OCR_MAX_WAITING", 8))
 INTERNAL_API_TOKEN = os.getenv("INTERNAL_API_TOKEN", "").strip()
 OPEN_PATHS = {"/health", "/ready"}

@@ -96,8 +96,19 @@ def test_health_shows_the_setting_and_a_page_is_read_at_the_same_size_on_both(mo
     body = TestClient(o.app).get("/health").json()
     assert body["device_setting"] == o.OCR_DEVICE in ("auto", "cpu", "gpu", "cuda")
     assert body["device"] == ("CUDA" if o.IS_GPU else "CPU")
-    if "OCR_MAX_DIM" not in os.environ:
-        assert o.OCR_MAX_DIM == 2048 == body["page"]["max_side_px"]
+    assert o.OCR_MAX_DIM == body["page"]["max_side_px"]
+
+
+def test_device_page_overrides(monkeypatch):
+    monkeypatch.delenv("OCR_MAX_DIM", raising=False)
+    monkeypatch.setenv("OCR_CPU_MAX_DIM", "1280")
+    monkeypatch.setenv("OCR_GPU_MAX_DIM", "1920")
+    monkeypatch.setattr(o, "IS_GPU", False)
+    assert o._page_setting("MAX_DIM", 1536, 2048) == 1280
+    monkeypatch.setattr(o, "IS_GPU", True)
+    assert o._page_setting("MAX_DIM", 1536, 2048) == 1920
+    monkeypatch.setenv("OCR_MAX_DIM", "1600")
+    assert o._page_setting("MAX_DIM", 1536, 2048) == 1600
 
 
 # ── Several pages in one model call, as on a GPU ──────────────────────────────

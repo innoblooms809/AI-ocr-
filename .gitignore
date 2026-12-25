@@ -50,3 +50,4 @@ logs/
 
 # Local secrets (LangSmith key etc.) — never commit
 .env.local
+!.env.defaults
