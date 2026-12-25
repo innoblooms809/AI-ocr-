@@ -160,6 +160,23 @@ def fake_generate_hf(batch, model, max_output_tokens=None):
     return [SimpleNamespace(raw=tok.decode(row[width:].tolist()), token_count=len(row) - width) for row in out]
 
 
+@pytest.mark.parametrize("confidence", [True, False])
+def test_gpu_ignores_batch_padding_and_final_stop(monkeypatch, confidence):
+    model = FakeChandraOnGpu()
+    o._instrument_model(model)
+    monkeypatch.setattr(o, "_model", model)
+    monkeypatch.setattr(o, "IS_GPU", True)
+    monkeypatch.setattr(o, "OCR_TOKEN_CONFIDENCE", confidence)
+    monkeypatch.setattr(o, "generate_hf", fake_generate_hf)
+    monkeypatch.setattr(o, "BatchInputItem", lambda image, prompt_type: SimpleNamespace(image=image))
+    monkeypatch.setattr(o, "OCR_BATCH_SIZE", 3)
+    # Page 1 ends at the last step, page 2 ends early, page 3 has no stop token.
+    monkeypatch.setitem(globals(), "PAGES", PAGES[:2] + [(["R"] * 6, [0.99] * 6)])
+    images = [Image.new("RGB", (40 + i, 40)) for i in range(3)]
+    out = o._generate(images, max_tokens=6)
+    assert [tokens for _, tokens, _ in out] == [5, 3, 6]
+
+
 @pytest.mark.parametrize("batch_size", [3, 2, 1])
 def test_each_page_of_a_batch_keeps_its_own_unsure_words(monkeypatch, batch_size):
     """3 pages in one call (as on a GPU), in calls of 2 + 1, and one by one (as on the CPU): the same."""

@@ -1,0 +1,4 @@
+# Optional add-ons for an existing Linux CUDA OCR environment.
+# Follow the README to build against the installed PyTorch version.
+causal-conv1d ; sys_platform == "linux"
+flash-linear-attention[cuda] ; sys_platform == "linux"

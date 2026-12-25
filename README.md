@@ -46,6 +46,7 @@ AI-OCR/
 │   └── test_model_inference.py
 │
 ├── requirements.txt
+├── requirements-gpu.txt           # Optional Linux NVIDIA kernels
 ├── .env
 └── README.md
 ```
@@ -72,6 +73,35 @@ AI-OCR/
      `pip install torch torchvision --index-url https://download.pytorch.org/whl/cu130`.
 
    `GET /health` shows `device` (the one in use) and `device_setting`. An old `DEVICE=` line does nothing.
+
+### Optional acceleration on Linux NVIDIA GPUs
+
+Run this once in the OCR environment after installing the base requirements and CUDA-enabled
+PyTorch. Skip it for CPU servers. The server never installs packages at startup.
+
+```bash
+source venv/bin/activate
+python -c 'import torch; print(torch.__version__, torch.version.cuda, torch.cuda.get_device_name(0))'
+```
+
+If that prints your GPU, install the kernels. Pinning the current PyTorch build lets pip
+report an incompatible dependency before replacing the working CUDA build.
+
+```bash
+python -m pip install setuptools wheel packaging ninja
+python -m pip install --no-build-isolation -r requirements-gpu.txt "torch==$(python -c 'import torch; print(torch.__version__)')"
+python -m pip check
+python -c 'from causal_conv1d import causal_conv1d_fn, causal_conv1d_update; from fla.ops.gated_delta_rule import chunk_gated_delta_rule, fused_recurrent_gated_delta_rule; print("OCR kernels imported")'
+```
+
+If no compatible binary is available, building [causal-conv1d](https://github.com/Dao-AILab/causal-conv1d)
+may require a CUDA toolkit with `nvcc` and a C++ compiler. Check the
+[Flash Linear Attention requirements](https://github.com/fla-org/flash-linear-attention/blob/main/INSTALL.md)
+if pip reports a version conflict. Recheck the kernels after changing PyTorch or CUDA.
+
+Restart the OCR service with `OCR_DEVICE=gpu python run_production.py`. Process one PDF and check
+the first batch for kernel fallback warnings. The separate `processor_kwargs` warning concerns
+the processor API and can still appear.
 
 ---
 

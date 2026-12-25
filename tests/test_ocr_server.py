@@ -94,6 +94,35 @@ def test_ocr_endpoints(client):
     assert any("Page 2" in w for w in body["warnings"])
 
 
+def test_gpu_returns_first_pass_with_partial_text(monkeypatch):
+    calls = []
+
+    def generate(images, limit, pages, **kwargs):
+        calls.append((limit, pages))
+        return [("complete answer", 6143, []), ("partial answer", 6144, []), ("", 0, [])]
+
+    monkeypatch.setattr(o, "IS_GPU", True)
+    monkeypatch.setattr(o, "OCR_MAX_OUTPUT_TOKENS", 6144)
+    monkeypatch.setattr(o, "OCR_MAX_OUTPUT_TOKENS_RETRY", 12288)
+    monkeypatch.setattr(o, "INTERNAL_API_TOKEN", "")
+    monkeypatch.setattr(o, "_model", object())
+    monkeypatch.setattr(o, "generate_hf", object())
+    monkeypatch.setattr(o, "BatchInputItem", object())
+    monkeypatch.setattr(o, "parse_markdown", lambda raw: raw)
+    monkeypatch.setattr(o, "_generate", generate)
+    monkeypatch.setattr(o, "pdf_to_images", lambda data: [lined_page() for _ in range(3)])
+    response = TestClient(o.app).post("/ocrOutput", files={"file": ("test.pdf", _pdf(3), "application/pdf")})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert calls == [(6144, [1, 2, 3])]
+    assert [page["truncated"] for page in body["pages"]] == [False, True, False]
+    assert not any(page["retried"] for page in body["pages"])
+    assert body["pages"][1]["markdown"] == "partial answer"
+    assert "partial answer" in body["combined_markdown"]
+    assert any("Page 2" in warning for warning in body["warnings"])
+    assert any("Page 3" in warning for warning in body["warnings"])
+
+
 def test_limits(client, monkeypatch):
     monkeypatch.setattr(o, "OCR_MAX_PAGES", 3)
     assert client.post("/v1/ocr", files={"file": ("big.pdf", _pdf(4), "application/pdf")}).status_code == 413

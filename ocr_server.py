@@ -13,9 +13,8 @@ What a page goes through:
   4. Resized to OCR_MAX_DIM — 2048 px on GPU. Chandra is built for pages up to
      3072×2048 (its own scale_to_fit); the old 1024 px cut lost handwriting detail.
   5. Mild contrast / sharpness (pale ink, pencil)
-  6. Chandra OCR-2 in mini-batches, up to OCR_MAX_OUTPUT_TOKENS per page. A page that
-     hits the limit (cut off mid-answer) is read again alone with twice the budget; a
-     page that comes back empty is read again without the contrast boost.
+  6. Chandra OCR-2 in mini-batches, up to OCR_MAX_OUTPUT_TOKENS per page. GPU returns
+     the first pass with warnings for incomplete pages. CPU can retry cut-off or empty pages.
   7. combined_markdown joins pages with "--- Page N ---" lines, so the evaluator knows
      where each answer is and an answer running onto the next page stays together.
   8. Each page also keeps its layout blocks (schema "viaexam.ocr/v1", ocr_layout.py): what each
@@ -276,7 +275,7 @@ OCR_BATCH_SIZE = max(1, _page_setting("BATCH_SIZE", cpu=1, gpu=8))
 # Reduce CPU image cost while retaining detail for handwriting. Dense pages get one bounded retry.
 OCR_MAX_DIM = _page_setting("MAX_DIM", cpu=1536, gpu=2048)
 OCR_MAX_OUTPUT_TOKENS = _page_setting("MAX_OUTPUT_TOKENS", cpu=1536, gpu=6144)
-OCR_MAX_OUTPUT_TOKENS_RETRY = _page_setting("MAX_OUTPUT_TOKENS_RETRY", cpu=2048, gpu=6144)
+OCR_MAX_OUTPUT_TOKENS_RETRY = 0 if IS_GPU else _page_setting("MAX_OUTPUT_TOKENS_RETRY", cpu=2048, gpu=0)
 OCR_PDF_DPI = _page_setting("PDF_DPI", cpu=200, gpu=200)
 OCR_DESKEW = os.getenv("OCR_DESKEW", "true").lower() != "false"
 OCR_MAX_FILE_BYTES = int(float(os.getenv("OCR_MAX_FILE_MB", "30")) * 1024 * 1024)
@@ -585,6 +584,7 @@ def _instrument_model(model: Any) -> None:
             recorder = _add_recorder(kwargs, replace=recorder)
             out = original(*args, **kwargs)
         _gen_stats.last = {"rows": rows, "started": t0, "first": clock.first,
+                           "output_counts": _gpu_output_counts(out, kwargs) if IS_GPU else None,
                            "confidence": _confidence_rows(recorder, out, kwargs)}
         return out
 
@@ -607,17 +607,46 @@ def _add_recorder(kwargs: Dict[str, Any], replace: Optional[Any] = None) -> Opti
         return None
 
 
+def _stop_ids(kwargs: Dict[str, Any]) -> List[int]:
+    eos = kwargs.get("eos_token_id")
+    stops = list(eos) if isinstance(eos, (list, tuple)) else [eos]
+    tokenizer = getattr(getattr(_model, "processor", None), "tokenizer", None)
+    stops.append(getattr(tokenizer, "pad_token_id", None))
+    return [token for token in stops if token is not None]
+
+
+def _gpu_output_counts(out: Any, kwargs: Dict[str, Any]) -> Optional[List[int]]:
+    """Chandra counts padded rows. Only unfinished rows can use the full token budget."""
+    try:
+        sequences = out if torch.is_tensor(out) else out.sequences
+        generated = sequences[:, kwargs["input_ids"].shape[1]:]
+        stops = set(_stop_ids(kwargs))
+        return [next((i for i, token in enumerate(row) if token in stops), len(row))
+                for row in generated.tolist()]
+    except (AttributeError, KeyError, IndexError, TypeError, RuntimeError) as exc:
+        logger.warning("Using Chandra token counts because page lengths were unavailable: %s", exc)
+        return None
+
+
+def _batch_counts(results: List[Any], stats: Optional[Dict[str, Any]]) -> List[int]:
+    counts = (stats or {}).get("output_counts")
+    if counts is not None and len(counts) == len(results):
+        return counts
+    return [int(getattr(r, "token_count", 0) or 0) for r in results]
+
+
+def _cutoff(limit: int) -> int:
+    # Preserve the CPU's two-token retry margin.
+    return limit if IS_GPU else limit - 2
+
+
 def _confidence_rows(recorder: Optional[Any], out: Any, kwargs: Dict[str, Any]) -> Optional[List[Any]]:
     """Per page of the batch: (token ids, probability of each), or None. Never raises."""
     if recorder is None:
         return None
     try:
         sequences = out if torch.is_tensor(out) else out.sequences
-        eos = kwargs.get("eos_token_id")
-        stops = list(eos) if isinstance(eos, (list, tuple)) else [eos]
-        tokenizer = getattr(getattr(_model, "processor", None), "tokenizer", None)
-        stops.append(getattr(tokenizer, "pad_token_id", None))
-        return recorder.rows(sequences, int(kwargs["input_ids"].shape[1]), stops)
+        return recorder.rows(sequences, int(kwargs["input_ids"].shape[1]), _stop_ids(kwargs))
     except Exception as e:
         logger.warning(f"  OCR confidence not read: {e}")
         return None
@@ -675,9 +704,10 @@ def _generate(images: List[Image.Image], max_tokens: int, pages: Optional[List[i
                          reason, t_wait, t_gen, time.time(), error, peak, stats)
         logger.info(f"     ✓ batch {b_idx} done in {time.perf_counter() - t_start:.2f}s")
         confidence = (stats or {}).get("confidence") or []
+        counts = _batch_counts(sub_results, stats)
         for k, r in enumerate(sub_results):
             raw = r.raw or ""
-            out.append((raw, int(getattr(r, "token_count", 0) or 0),
+            out.append((raw, counts[k],
                         _unsure_spans(raw, confidence[k] if k < len(confidence) else None)))
     return out
 
@@ -688,12 +718,13 @@ def _trace_batch(sub: List[Any], results: List[Any], pages: List[int], b_idx: in
     """One Chandra batch: kept for the dashboard (ocr_telemetry), and sent to LangSmith as an llm run
     when tracing is on — the pages (their sizes, never the pictures), the text read from each,
     output tokens, and the wait for the model."""
-    tokens = [int(getattr(r, "token_count", 0) or 0) for r in results]
+    tokens = _batch_counts(results, stats)
+    cut_off_pages = [p for p, t in zip(pages, tokens) if t >= _cutoff(max_tokens)]
     rows = (stats or {}).get("rows") or []
     first = (stats or {}).get("first")
     started = (stats or {}).get("started")
     ot.batch(pages, tokens, reason, max_tokens, t_gen - t_wait, t_end - t_gen, vram_peak_mb, error, started_at=t_wait,
-             inputs=rows if len(rows) == len(pages) else None,
+             inputs=rows if len(rows) == len(pages) else None, cut_off_pages=cut_off_pages,
              ttft_s=(first - started) if first and started else None,
              prep_s=(started - t_gen) if started else None)
     if not lst.enabled():
@@ -714,7 +745,7 @@ def _trace_batch(sub: List[Any], results: List[Any], pages: List[int], b_idx: in
         first_token=first,
         model="chandra-ocr-2", max_tokens=max_tokens, tags=[f"ocr:{reason}"],
         metadata={"pages": pages, "tokens_per_page": tokens, "lock_wait_s": round(t_gen - t_wait, 3),
-                  "cut_off_pages": [p for p, t in zip(pages, tokens) if t >= max_tokens - 2],
+                  "cut_off_pages": cut_off_pages,
                   "batch_size": len(sub), "device": "cuda" if IS_GPU else "cpu",
                   "tokens_per_s": round(sum(tokens) / (t_end - t_gen), 1) if tokens and t_end > t_gen else None,
                   "vram_peak_mb": vram_peak_mb,
@@ -745,9 +776,8 @@ def run_batch_ocr(images: List[Image.Image]) -> List[Dict[str, Any]]:
       1. Parallel conditioning (deskew, resize, contrast) on the I/O executor
       2. Blank pages skipped
       3. Chandra OCR-2 forward pass under torch.inference_mode()
-      4. Pages cut off at the token limit are read again with a bigger budget; pages that
-         came back empty are read again without the contrast boost
-      5. Markdown parse of raw outputs
+      4. Parse Markdown and flag pages that may have been cut off
+      5. CPU only: retry cut-off or empty pages
     """
     if _model is None:
         load_model()
@@ -777,9 +807,14 @@ def run_batch_ocr(images: List[Image.Image]) -> List[Dict[str, Any]]:
         return pages
 
     outputs = _generate([conditioned[i][0] for i in todo], OCR_MAX_OUTPUT_TOKENS, pages=[i + 1 for i in todo])
+    cutoff = _cutoff(OCR_MAX_OUTPUT_TOKENS)
     for idx, (raw, tokens, spans) in zip(todo, outputs):
         pages[idx].update(markdown=parse_markdown(raw) if raw else "", raw=raw, unsure=spans)
-        pages[idx]["truncated"] = tokens >= OCR_MAX_OUTPUT_TOKENS - 2
+        pages[idx]["truncated"] = tokens >= cutoff
+
+    if IS_GPU:
+        # Return partial text and flags even if an old environment still sets a retry budget.
+        return pages
 
     # Second chances, one page at a time (rare, so no batching needed).
     for idx in todo:

@@ -1,3 +1,4 @@
+# Optional Linux NVIDIA kernels are installed separately from requirements-gpu.txt.
 torch
 torchvision
 transformers>=4.45.0
@@ -13,4 +14,4 @@ chandra-ocr[hf]
 PyMuPDF
 requests
 # LangSmith tracing: agent addressing (LANGSMITH_AGENT_ID / _ENVIRONMENT) needs 0.15+
-langsmith>=0.15.0
+langsmith>=0.14.17

@@ -114,7 +114,7 @@ def page_sizes(sizes: List[str]) -> None:
 def batch(pages: List[int], tokens: List[int], reason: str, max_tokens: int, wait_s: float, gen_s: float,
           vram_peak_mb: Optional[float], error: str = "", started_at: Optional[float] = None,
           inputs: Optional[List[Dict[str, Any]]] = None, ttft_s: Optional[float] = None,
-          prep_s: Optional[float] = None) -> None:
+          prep_s: Optional[float] = None, cut_off_pages: Optional[List[int]] = None) -> None:
     """One Chandra batch of the current document (`started_at`: when it began waiting for the model;
     `inputs`: per page {"input", "image", "prompt"} tokens; `ttft_s`: model start → first token;
     `prep_s`: Chandra turning the pages into model inputs)."""
@@ -127,7 +127,8 @@ def batch(pages: List[int], tokens: List[int], reason: str, max_tokens: int, wai
         "reason": reason, "pages": pages, "tokens_per_page": tokens, "output_tokens": out, "max_tokens": max_tokens,
         "start_s": round(max(start, 0.0), 3), "wait_s": round(wait_s, 3), "gen_s": round(gen_s, 3),
         "tokens_per_s": round(out / gen_s, 1) if gen_s > 0 and out else None,
-        "cut_off_pages": [p for p, t in zip(pages, tokens) if t >= max_tokens - 2],
+        "cut_off_pages": cut_off_pages if cut_off_pages is not None else [
+            p for p, t in zip(pages, tokens) if t >= max_tokens],
         "vram_peak_mb": vram_peak_mb, "error": error,
         "input_tokens_per_page": [r.get("input") for r in inputs] if inputs else None,
         "image_tokens_per_page": [r.get("image") for r in inputs] if inputs else None,
