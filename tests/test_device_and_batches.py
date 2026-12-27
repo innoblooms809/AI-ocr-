@@ -161,7 +161,8 @@ def fake_generate_hf(batch, model, max_output_tokens=None):
 
 
 @pytest.mark.parametrize("confidence", [True, False])
-def test_gpu_ignores_batch_padding_and_final_stop(monkeypatch, confidence):
+def test_gpu_ignores_batch_padding_and_final_stop(monkeypatch, confidence, caplog):
+    caplog.set_level("INFO", logger="ocr_server")
     model = FakeChandraOnGpu()
     o._instrument_model(model)
     monkeypatch.setattr(o, "_model", model)
@@ -175,6 +176,7 @@ def test_gpu_ignores_batch_padding_and_final_stop(monkeypatch, confidence):
     images = [Image.new("RGB", (40 + i, 40)) for i in range(3)]
     out = o._generate(images, max_tokens=6)
     assert [tokens for _, tokens, _ in out] == [5, 3, 6]
+    assert "pages [1, 2, 3] | tokens per page [5, 3, 6] | cut off [3]" in caplog.text
 
 
 @pytest.mark.parametrize("batch_size", [3, 2, 1])

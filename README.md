@@ -128,6 +128,28 @@ Check that it is up:
 
 ---
 
+## Inspect the OCR output
+
+The console and `logs/ocr_server.log` show document IDs, batch page numbers, output
+tokens per page, wait time, generation time, speed and peak GPU memory when available.
+The page entries show the final text sent to the evaluator, uncertain words, confidence
+and flags for blank, retried or truncated pages. The page entries appear once all batches
+and any CPU retries have finished.
+
+Follow the file from this project folder on Linux with `tail -F logs/ocr_server.log`.
+Search for the same backend run ID as the evaluator when the caller supplies
+`X-Trace-Run-Id`. Each OCR request also has a separate document ID.
+
+| Setting | Effect after restarting the server |
+| --- | --- |
+| `OCR_LOG_TEXT=true` | Includes page text and uncertain words in the console and saved logs |
+| `OCR_LOG_SAVE=true` | Saves the OCR log and keeps seven rotated files |
+| `OCR_LOG_DIR=logs` | Sets the folder relative to this project, or use an absolute path |
+
+Keep these files private. For normal use set `OCR_LOG_TEXT=false` to omit student writing.
+Use `OCR_LOG_SAVE=false` for console only. Process environment settings take priority over
+the tracked `.env`. These switches are independent of OCR telemetry and LangSmith.
+
 ## 🔗 Example Request
 
 ```bash

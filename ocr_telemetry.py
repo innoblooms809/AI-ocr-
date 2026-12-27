@@ -58,6 +58,11 @@ def _bump() -> None:
 _current: "contextvars.ContextVar[Optional[Dict[str, Any]]]" = contextvars.ContextVar("ocr_doc", default=None)
 
 
+def current_document_id() -> str:
+    """The same request identifier as the OCR dashboard, also in worker threads."""
+    return (_current.get() or {}).get("id", "-")
+
+
 def _mb(n: float) -> float:
     return round(float(n) / 2 ** 20, 1)
 

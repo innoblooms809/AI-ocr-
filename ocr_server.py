@@ -123,6 +123,7 @@ import langsmith_tracing as lst  # noqa: E402
 lst.configure("ocr-server", "3.1.0")
 # Per-document figures (pages, tokens, time, GPU) for the AI server's dashboard: GET /telemetry/documents.
 import ocr_telemetry as ot  # noqa: E402
+import ocr_log  # noqa: E402
 # Layout blocks of each page and the words the model guessed (pure Python / a logits processor).
 import ocr_layout as layout  # noqa: E402
 import ocr_confidence as oc  # noqa: E402
@@ -181,6 +182,7 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 logger = logging.getLogger("ocr_server")
+ocr_log.start()
 
 logger.info(
     f"🖥️  Hardware profile: {CPU_LOGICAL} logical CPUs | {CPU_PHYSICAL} physical cores "
@@ -679,8 +681,8 @@ def _generate(images: List[Image.Image], max_tokens: int, pages: Optional[List[i
     for i in range(0, len(batch), OCR_BATCH_SIZE):
         sub = batch[i : i + OCR_BATCH_SIZE]
         b_idx = i // OCR_BATCH_SIZE + 1
-        logger.info(f"  🧠 OCR batch {b_idx}/{total_batches}  ({len(sub)} page(s))…")
-        t_start = time.perf_counter()
+        logger.info("[doc %s] OCR batch %d/%d | %s | pages %s | limit %d tokens per page",
+                    ot.current_document_id(), b_idx, total_batches, reason, pages[i:i + len(sub)], max_tokens)
         t_wait = t_gen = time.time()
         sub_results: List[Any] = []
         error = ""
@@ -702,7 +704,6 @@ def _generate(images: List[Image.Image], max_tokens: int, pages: Optional[List[i
         finally:
             _trace_batch(sub, sub_results, pages[i : i + OCR_BATCH_SIZE], b_idx, total_batches, max_tokens,
                          reason, t_wait, t_gen, time.time(), error, peak, stats)
-        logger.info(f"     ✓ batch {b_idx} done in {time.perf_counter() - t_start:.2f}s")
         confidence = (stats or {}).get("confidence") or []
         counts = _batch_counts(sub_results, stats)
         for k, r in enumerate(sub_results):
@@ -720,6 +721,13 @@ def _trace_batch(sub: List[Any], results: List[Any], pages: List[int], b_idx: in
     output tokens, and the wait for the model."""
     tokens = _batch_counts(results, stats)
     cut_off_pages = [p for p, t in zip(pages, tokens) if t >= _cutoff(max_tokens)]
+    duration = t_end - t_gen
+    logger.info("[doc %s] Batch %d/%d %s | pages %s | tokens per page %s | cut off %s"
+                " | wait %.2fs | generation %.2fs | %.1f tokens/s | peak VRAM %s",
+                ot.current_document_id(), b_idx, total, "failed" if error else "done",
+                pages, tokens, cut_off_pages, t_gen - t_wait, duration,
+                sum(tokens) / duration if duration > 0 else 0,
+                f"{vram_peak_mb:.1f} MB" if vram_peak_mb is not None else "unavailable")
     rows = (stats or {}).get("rows") or []
     first = (stats or {}).get("first")
     started = (stats or {}).get("started")
@@ -1126,7 +1134,6 @@ async def _read_document(file: UploadFile, request: Optional[Request] = None) ->
         if n_pages > OCR_MAX_PAGES:
             raise HTTPException(413, f"The PDF has {n_pages} pages; the limit is {OCR_MAX_PAGES}.")
 
-    logger.info(f"📥 Received: {file.filename!r}  ({len(file_bytes):,} bytes  pdf={is_pdf})")
     start = time.time()
 
     def _sync_process() -> OCROutputResponse:
@@ -1160,6 +1167,7 @@ async def _read_document(file: UploadFile, request: Optional[Request] = None) ->
             pages.append(PageOCR(page=idx + 1, markdown=md, confidence=conf, blank=res["blank"],
                                  rotation=res["rotation"], retried=res["retried"], truncated=res["truncated"],
                                  width=int(size[0]), height=int(size[1]), blocks=_blocks(res, idx + 1)))
+            ocr_log.page(ot.current_document_id(), pages[-1])
 
         combined = combine_pages(pages)
         structs  = extract_structures(combined)
@@ -1171,7 +1179,7 @@ async def _read_document(file: UploadFile, request: Optional[Request] = None) ->
         ot.finish([pg.model_dump() for pg in pages], len(combined), avg_conf, warnings_out)
 
         logger.info(
-            f"✅ OCR Done — {len(pages)} page(s)  avg-conf={avg_conf}  "
+            f"[doc {ot.current_document_id()}] OCR Done — {len(pages)} page(s)  avg-conf={avg_conf}  "
             f"{len(combined):,} chars  {elapsed}s"
             + (f"  ⚠ {'; '.join(warnings_out)}" if warnings_out else "")
         )
@@ -1199,7 +1207,10 @@ async def _read_document(file: UploadFile, request: Optional[Request] = None) ->
             metadata={"model": "chandra-ocr-2", "device": "cuda" if IS_GPU else "cpu"},
         ) as trace, ot.document(file.filename, len(file_bytes), bool(is_pdf or ext == PDF_EXTENSION),
                                 thread_id=lst.thread_id(), backend_run_id=lst.inbound_info().get("backend_run_id", ""),
-                                trace_id=trace.trace_id):
+                                trace_id=trace.trace_id) as doc:
+            logger.info("[doc %s] Received %r | %d bytes | backend run %s | %s | batch size %d | %d DPI",
+                        doc["id"], file.filename, len(file_bytes), ocr_log.safe(doc["backend_run_id"] or "-"),
+                        "GPU" if IS_GPU else "CPU", OCR_BATCH_SIZE, OCR_PDF_DPI)
             result = await run_document(_sync_process)
             trace.end(outputs={
                 "pages": result.total_pages, "average_confidence": result.average_confidence,

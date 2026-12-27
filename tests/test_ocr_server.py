@@ -94,6 +94,44 @@ def test_ocr_endpoints(client):
     assert any("Page 2" in w for w in body["warnings"])
 
 
+@pytest.mark.parametrize("show_text", [True, False])
+def test_inspection_console_and_rotating_file(client, caplog, monkeypatch, tmp_path, show_text):
+    import re
+    import ocr_log
+    monkeypatch.setattr(ocr_log, "SHOW_TEXT", show_text)
+    monkeypatch.setenv("OCR_LOG_SAVE", "true")
+    monkeypatch.setenv("OCR_LOG_DIR", str(tmp_path))
+    caplog.set_level("INFO", logger="ocr_server")
+    original = list(o.logger.handlers)
+    try:
+        ocr_log.start()
+        ocr_log.start()
+        r = client.post("/v1/ocr", files={"file": ("sheet.pdf", _pdf(2), "application/pdf")})
+        assert r.json()["pages"][1]["truncated"]
+        saved = (tmp_path / "ocr_server.log").read_text(encoding="utf-8")
+        for text in (saved, caplog.text):
+            assert text.count("Page 2 | TRUNCATED") == 1
+            assert ("OCR | page 1 text" in text) == show_text
+            assert len(set(re.findall(r"\[doc ([a-f0-9]{12})\]", text))) == 1
+            assert "[doc -]" not in text
+    finally:
+        for handler in list(o.logger.handlers):
+            if handler not in original:
+                o.logger.removeHandler(handler)
+                handler.close()
+
+
+def test_ocr_log_is_readable_and_escapes_control_characters(caplog, monkeypatch):
+    import ocr_log
+    monkeypatch.setattr(ocr_log, "SHOW_TEXT", True)
+    caplog.set_level("INFO", logger="ocr_server")
+    pg = o.PageOCR(page=4, markdown="<table><tr><td>H₂O</td><td>पाणी</td></tr></table>\n\x1b[31m",
+                   blocks=[{"unsure": [{"text": "H₂O", "p": 0.3}]}])
+    ocr_log.page("unit", pg)
+    assert "H₂O | पाणी" in caplog.text and "H₂O (0.3)" in caplog.text
+    assert "\x1b" not in caplog.text and "<td>" not in caplog.text
+
+
 def test_gpu_returns_first_pass_with_partial_text(monkeypatch):
     calls = []
 
