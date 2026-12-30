@@ -127,10 +127,95 @@ def to_upright(bbox: Optional[List[int]], angle: float, upright_size: Optional[T
     return out if out[2] > out[0] and out[3] > out[1] else bbox
 
 
+# ── Question numbers Chandra's markdown converter loses ───────────────────────────────────────────
+# It drops the number a student wrote before a list item and counts from 1 itself, so "3) … 5) …" came
+# out as "1. … 2. …" and "a) …" as "1. a) …": other questions' numbers. And it leaves out page headers,
+# where the "Q.3" written beside the printed "Q. No." can end up.
+_OWN_NUMBER = re.compile(r"\s*(?:[(\[]?\s*(?:\d{1,3}|[०-९]{1,3}|[A-Za-z]|[ivxIVX]{2,6}|[अ-ह])\s*[.)\]:](?!\d)|[①-⑳]"
+                         r"|Q(?:ue(?:s(?:tion)?)?)?\s*[.\-:)]*\s*\d)")
+_PRINTED_NUMBER = re.compile(r"\bQ\.?\s*No\b\.?|प्र\.?\s*क्र\.?", re.IGNORECASE)
+_QUESTION_NUMBER = re.compile(r"(?:^|[\s|(\[])(?:Q|Que|Ques|Question|Ans|Answer|प्र|प्रश्न)\s*[.\-:)\]]*\s*[\d०-९]{1,2}(?!\d)",
+                              re.IGNORECASE)
+_ROMAN = ((10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i"))
+
+
+def _counted(n: int, kind: str) -> str:
+    """The n-th item's number in a list of this type attribute (1, a, A, i, I)."""
+    if kind.lower() == "a" and 1 <= n <= 26:
+        letter = "abcdefghijklmnopqrstuvwxyz"[n - 1]
+        return letter.upper() if kind == "A" else letter
+    if kind.lower() == "i" and 1 <= n <= 39:
+        out = ""
+        for value, numeral in _ROMAN:
+            while n >= value:
+                out, n = out + numeral, n - value
+        return out.upper() if kind == "I" else out
+    return str(n)
+
+
+def _int(value: Any, otherwise: int) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return otherwise
+
+
+def keep_list_numbers(raw: str) -> str:
+    """`raw` with every numbered list as lines that carry their own numbers. A list the converter
+    would number the same way is left as it is."""
+    if "<ol" not in raw.lower():
+        return raw
+    soup = BeautifulSoup(raw, "html.parser")
+    changed = False
+    for ol in soup.find_all("ol"):
+        items = ol.find_all("li", recursive=False)
+        kind = str(ol.get("type") or "1")
+        n = count = _int(ol.get("start"), 1)
+        numbers, same = [], kind == "1"
+        for li in items:
+            n = _int(li.get("value"), n)
+            text = li.get_text()
+            if _OWN_NUMBER.match(text):
+                plain = re.match(r"\s*(\d+)[.)]\s", text)
+                numbers.append("")
+                same = same and plain is not None and int(plain.group(1)) == count
+            else:
+                numbers.append(_counted(n, kind) + ". ")
+                same = same and n == count
+            n, count = n + 1, count + 1
+        if same:
+            continue
+        for li, own in zip(items, numbers):
+            first = next((c for c in li.contents if str(c).strip()), None)
+            (first if getattr(first, "name", None) == "p" else li).insert(0, own)
+            li.name = "div"
+        ol.name = "section"             # not a div: the converter takes top-level divs for the page's blocks
+        changed = True
+    return str(soup) if changed else raw
+
+
+def _has_question_number(text: str) -> bool:
+    return bool(_QUESTION_NUMBER.search(_PRINTED_NUMBER.sub(" ", text)))
+
+
+def readable(raw: str) -> str:
+    """One page's raw output, ready for the markdown converter: list numbers kept, and a page header or
+    footer that holds a question number made a text block."""
+    starts = list(_BLOCK_START_RE.finditer(raw))
+    for i in reversed(range(len(starts))):
+        tag = starts[i].group(0)
+        end = starts[i + 1].start() if i + 1 < len(starts) else len(raw)
+        if re.search(r"page-(?:header|footer)", tag, re.IGNORECASE):
+            if _has_question_number(BeautifulSoup(raw[starts[i].end():end], "html.parser").get_text(" ")):
+                tag = re.sub(r"page-(?:header|footer)", "Text", tag, flags=re.IGNORECASE)
+                raw = raw[:starts[i].start()] + tag + raw[starts[i].end():]
+    return keep_list_numbers(raw)
+
+
 def _markdown(div_html: str, headers: bool) -> str:
     if parse_markdown is None:
         return BeautifulSoup(div_html, "html.parser").get_text(" ", strip=True)
-    return parse_markdown(div_html, include_headers_footers=headers)
+    return parse_markdown(keep_list_numbers(div_html), include_headers_footers=headers)
 
 
 def _drawing_description(div) -> str:
@@ -229,11 +314,14 @@ def page_blocks(raw: str, angle: float = 0.0, upright_size: Optional[Tuple[int, 
         if label == "Blank-Page":
             continue
         kind = KIND_BY_LABEL.get(label, "text")
+        in_header = kind in ("header", "footer")
+        if in_header and _has_question_number(div.get_text(" ")):
+            kind = "text"
         bbox = to_upright(_parse_bbox(div.get("data-bbox")), angle, upright_size)
         if kind == "drawing":
             block = Block(kind, label, bbox, description=_drawing_description(div))
         else:
-            text = _markdown(str(div), headers=kind in ("header", "footer"))
+            text = _markdown(str(div), headers=in_header)
             if not text.strip():
                 continue
             block = Block(kind, label, bbox, text=text)

@@ -52,6 +52,7 @@ def traced(monkeypatch):
     monkeypatch.setattr(o, "parse_markdown", lambda raw: raw)
     monkeypatch.setattr(o, "generate_hf", lambda batch, model, max_output_tokens: [FakeResult("1. The answer", 42) for _ in batch])
     monkeypatch.setattr(o, "INTERNAL_API_TOKEN", "")
+    monkeypatch.setattr(o, "OCR_REREADS", 0)      # one model call per page: "1. The answer" is far less than is on page_png()
     return fake
 
 

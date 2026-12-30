@@ -30,6 +30,18 @@ def test_blank_page():
     assert not o.is_blank_page(lined_page())
 
 
+def test_faint_line_kept_but_rules_and_white_space_are_blank():
+    page = Image.new("L", (350, 500), 250)
+    draw = ImageDraw.Draw(page)
+    for y in range(40, 480, 16):
+        draw.line((5, y, 340, y), fill=160)
+    assert o.is_blank_page(page)
+    for x in range(70, 160, 6):
+        draw.rectangle((x, 91, x+1, 98), fill=155)
+    assert not o.is_blank_page(page)
+    assert o.is_blank_page(Image.new("L", (10, 10), 255))
+
+
 def test_deskew_finds_the_tilt():
     assert o.estimate_skew(lined_page(0)) == 0.0
     angle = o.estimate_skew(lined_page(3.0))
@@ -94,6 +106,18 @@ def test_ocr_endpoints(client):
     assert any("Page 2" in w for w in body["warnings"])
 
 
+def test_ocr_empty_table_warning_keeps_original_page(client, monkeypatch):
+    grid = "<table><tr><td>Q. No.</td>" + "<td></td>" * 50 + "&lt;td</tr></table>"
+    assert not o._empty_table_output(grid.replace("<td></td>", "<td>7</td>", 1))
+    monkeypatch.setattr(o, "run_batch_ocr", lambda _: [
+        dict(markdown=grid, blank=False, rotation=0, retried=False, truncated=True)])
+    body = client.post("/ocrOutput", files={"file": ("grid.png", _png(), "image/png")}).json()
+    assert body["pages"][0]["confidence"] == 0
+    assert not body["pages"][0]["blank"] and body["pages"][0]["truncated"]
+    assert grid in body["combined_markdown"]
+    assert any("empty OCR table" in w for w in body["warnings"])
+
+
 @pytest.mark.parametrize("show_text", [True, False])
 def test_inspection_console_and_rotating_file(client, caplog, monkeypatch, tmp_path, show_text):
     import re
@@ -132,16 +156,20 @@ def test_ocr_log_is_readable_and_escapes_control_characters(caplog, monkeypatch)
     assert "\x1b" not in caplog.text and "<td>" not in caplog.text
 
 
-def test_gpu_returns_first_pass_with_partial_text(monkeypatch):
+@pytest.mark.parametrize("gpu,cap", [(False, 1536), (True, 6144)])
+def test_returns_first_pass_with_partial_text(monkeypatch, gpu, cap):
+    """With reading again switched off (OCR_REREADS=0); see test_ocr_reread.py for the rest."""
     calls = []
 
     def generate(images, limit, pages, **kwargs):
         calls.append((limit, pages))
-        return [("complete answer", 6143, []), ("partial answer", 6144, []), ("", 0, [])]
+        return [("complete answer", cap - 1, []), ("partial answer", cap, []), ("", 0, [])]
 
-    monkeypatch.setattr(o, "IS_GPU", True)
-    monkeypatch.setattr(o, "OCR_MAX_OUTPUT_TOKENS", 6144)
-    monkeypatch.setattr(o, "OCR_MAX_OUTPUT_TOKENS_RETRY", 12288)
+    monkeypatch.setattr(o, "IS_GPU", gpu)
+    monkeypatch.setattr(o, "OCR_MAX_OUTPUT_TOKENS", cap)
+    monkeypatch.setattr(o, "OCR_REREADS", 0)
+    monkeypatch.setenv("OCR_CPU_MAX_OUTPUT_TOKENS_RETRY", "12288")
+    monkeypatch.setenv("OCR_MAX_OUTPUT_TOKENS_RETRY", "12288")
     monkeypatch.setattr(o, "INTERNAL_API_TOKEN", "")
     monkeypatch.setattr(o, "_model", object())
     monkeypatch.setattr(o, "generate_hf", object())
@@ -152,7 +180,7 @@ def test_gpu_returns_first_pass_with_partial_text(monkeypatch):
     response = TestClient(o.app).post("/ocrOutput", files={"file": ("test.pdf", _pdf(3), "application/pdf")})
     assert response.status_code == 200, response.text
     body = response.json()
-    assert calls == [(6144, [1, 2, 3])]
+    assert calls == [(cap, [1, 2, 3])]
     assert [page["truncated"] for page in body["pages"]] == [False, True, False]
     assert not any(page["retried"] for page in body["pages"])
     assert body["pages"][1]["markdown"] == "partial answer"

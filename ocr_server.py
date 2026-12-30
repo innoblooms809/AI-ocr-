@@ -13,8 +13,11 @@ What a page goes through:
   4. Resized to OCR_MAX_DIM — 2048 px on GPU. Chandra is built for pages up to
      3072×2048 (its own scale_to_fit); the old 1024 px cut lost handwriting detail.
   5. Mild contrast / sharpness (pale ink, pencil)
-  6. Chandra OCR-2 in mini-batches, up to OCR_MAX_OUTPUT_TOKENS per page. GPU returns
-     the first pass with warnings for incomplete pages. CPU can retry cut-off or empty pages.
+  6. Chandra OCR-2 in mini-batches, up to OCR_MAX_OUTPUT_TOKENS per page. A page that only
+     repeats itself (a ruled booklet page taken for an empty table) is stopped at once, and read
+     again with something changed, up to OCR_REREADS times (ocr_reread.py). A page with writing
+     that still could not be read is marked "unread", for a teacher. A page cut off at the token
+     limit is returned as it is, with a warning.
   7. combined_markdown joins pages with "--- Page N ---" lines, so the evaluator knows
      where each answer is and an answer running onto the next page stays together.
   8. Each page also keeps its layout blocks (schema "viaexam.ocr/v1", ocr_layout.py): what each
@@ -47,7 +50,7 @@ import threading
 import unicodedata
 import warnings
 from typing import List, Dict, Any, Optional, Tuple
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from concurrent.futures import ThreadPoolExecutor
 
 
@@ -127,6 +130,8 @@ import ocr_log  # noqa: E402
 # Layout blocks of each page and the words the model guessed (pure Python / a logits processor).
 import ocr_layout as layout  # noqa: E402
 import ocr_confidence as oc  # noqa: E402
+# The pages Chandra could not read: how they are recognised, and what is changed to read them again.
+import ocr_reread as rr  # noqa: E402
 
 # ─── Suppress noisy warnings ──────────────────────────────────────────────────
 warnings.filterwarnings("ignore", message=".*processor_kwargs.*")
@@ -274,10 +279,14 @@ def _page_setting(name: str, cpu: int, gpu: int) -> int:
 
 # Batch size: 8 pages per CUDA batch (GPU) | 1 page per CPU pass (avoids padding & L3 thrashing)
 OCR_BATCH_SIZE = max(1, _page_setting("BATCH_SIZE", cpu=1, gpu=8))
-# Reduce CPU image cost while retaining detail for handwriting. Dense pages get one bounded retry.
+# Reduce CPU image cost while retaining detail for handwriting.
 OCR_MAX_DIM = _page_setting("MAX_DIM", cpu=1536, gpu=2048)
 OCR_MAX_OUTPUT_TOKENS = _page_setting("MAX_OUTPUT_TOKENS", cpu=1536, gpu=6144)
-OCR_MAX_OUTPUT_TOKENS_RETRY = 0 if IS_GPU else _page_setting("MAX_OUTPUT_TOKENS_RETRY", cpu=2048, gpu=0)
+# How often a page Chandra could not read is read again, each time with something else changed
+# (ocr_reread.ATTEMPTS). 0: the first pass only; such a page is then only marked "unread".
+OCR_REREADS = min(max(0, _page_setting("REREADS", cpu=3, gpu=3)), len(rr.ATTEMPTS))
+# A page that only repeats itself ends after about 350 tokens instead of at the limit.
+OCR_STOP_REPEATS = os.getenv("OCR_STOP_REPEATS", "true").lower() != "false"
 OCR_PDF_DPI = _page_setting("PDF_DPI", cpu=200, gpu=200)
 OCR_DESKEW = os.getenv("OCR_DESKEW", "true").lower() != "false"
 OCR_MAX_FILE_BYTES = int(float(os.getenv("OCR_MAX_FILE_MB", "30")) * 1024 * 1024)
@@ -307,7 +316,21 @@ def is_blank_page(img: Image.Image, ink_ratio: float = 0.0012) -> bool:
     if arr.size == 0:
         return True
     dark = float((arr < 140).mean())
-    return dark < ink_ratio
+    if dark >= ink_ratio:
+        return False
+    # One faint line can be far below the whole-page ink threshold.
+    # On the same thumbnail look for several rows of short strokes, excluding
+    # scan edges, long ruled lines, and isolated speckles. No extra model pass.
+    h, w = arr.shape
+    if h < 24 or w < 24:
+        return True
+    body = arr[h//12:h-h//25, w//12:w-w//12]
+    contrast = min(170, float(np.median(body)) - 40)
+    counts = (body < contrast).sum(axis=1)
+    counts[counts > body.shape[1] * 0.75] = 0
+    bands = np.lib.stride_tricks.sliding_window_view(counts, 12)
+    strokes = ((bands >= 5).sum(axis=1) >= 6) & (bands.sum(axis=1) >= 100)
+    return not bool(strokes.any())
 
 
 def estimate_skew(img: Image.Image, max_angle: float = 5.0, step: float = 0.5) -> float:
@@ -346,6 +369,15 @@ def estimate_skew(img: Image.Image, max_angle: float = 5.0, step: float = 0.5) -
     return round(best_angle, 2)
 
 
+def _enhanced(img: Image.Image) -> Image.Image:
+    return ImageEnhance.Sharpness(ImageEnhance.Contrast(img).enhance(1.2)).enhance(1.1)
+
+
+def _page_ink(img: Image.Image) -> rr.PageInk:
+    """The printed lines and the handwriting of a page, straightened and sized as Chandra gets it."""
+    return rr.PageInk(_preprocess_single(img, OCR_MAX_DIM, enhance=False)[0])
+
+
 def _preprocess_single(img: Image.Image, max_dim: int = OCR_MAX_DIM, enhance: bool = True) -> Tuple[Image.Image, float]:
     """
     Per-page conditioning → (image, rotation applied):
@@ -370,10 +402,7 @@ def _preprocess_single(img: Image.Image, max_dim: int = OCR_MAX_DIM, enhance: bo
             img    = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
             logger.info(f"  ⚡ Auto-scaled {w}×{h} → {new_w}×{new_h}")
 
-        if enhance:
-            img = ImageEnhance.Contrast(img).enhance(1.2)
-            img = ImageEnhance.Sharpness(img).enhance(1.1)
-        return img, rotation
+        return (_enhanced(img) if enhance else img), rotation
     except Exception as e:
         logger.warning(f"Image preprocessing warning: {e}")
         return img.convert("RGB"), rotation
@@ -428,6 +457,15 @@ def pdf_to_images(file_bytes: bytes, dpi: int = OCR_PDF_DPI) -> List[Image.Image
 # ─────────────────────────────────────────────────────────────────────────────
 # Confidence scoring
 # ─────────────────────────────────────────────────────────────────────────────
+def _empty_table_output(markdown: str) -> bool:
+    """Repeated empty HTML cells aren't evidence of readable handwriting."""
+    if len(re.findall(r"<td\b[^>]*>\s*</td>", markdown, re.I)) < 32:
+        return False
+    visible = re.sub(r"</?(?:table|thead|tbody|tr|th|td)\b[^>]*>", " ", markdown, flags=re.I)
+    visible = re.sub(r"&lt;/?(?:td|tr)?\s*$", "", visible, flags=re.I)
+    return not re.sub(r"Q\.\s*No\.", "", visible, flags=re.I).strip()
+
+
 def compute_page_confidence(raw_md: str) -> float:
     """Character quality of one page's text, for any script.
 
@@ -436,7 +474,7 @@ def compute_page_confidence(raw_md: str) -> float:
     checked for vowels (noise like "xqzt" has none). The old English-only check scored
     every Hindi page as garbage."""
     text = (raw_md or "").strip()
-    if not text:
+    if not text or _empty_table_output(text):
         return 0.0
     cats = [unicodedata.category(c) for c in text if not c.isspace()]
     if not cats:
@@ -574,17 +612,19 @@ def _instrument_model(model: Any) -> None:
             rows = []
         clock = _TokenClock()
         t0 = time.time()
+        _add_rules(model, kwargs, getattr(_gen_stats, "attempt", None))
         if kwargs.get("streamer") is None:
             kwargs["streamer"] = clock
         recorder = _add_recorder(kwargs)
-        try:
-            out = original(*args, **kwargs)
-        except ValueError as e:
-            if "streamer" not in str(e) or kwargs.get("streamer") is not clock:
-                raise
-            kwargs.pop("streamer")                 # a transformers build that refuses a streamer here
-            recorder = _add_recorder(kwargs, replace=recorder)
-            out = original(*args, **kwargs)
+        with _same_every_time(bool(kwargs.get("do_sample"))):
+            try:
+                out = original(*args, **kwargs)
+            except ValueError as e:
+                if "streamer" not in str(e) or kwargs.get("streamer") is not clock:
+                    raise
+                kwargs.pop("streamer")             # a transformers build that refuses a streamer here
+                recorder = _add_recorder(kwargs, replace=recorder)
+                out = original(*args, **kwargs)
         _gen_stats.last = {"rows": rows, "started": t0, "first": clock.first,
                            "output_counts": _gpu_output_counts(out, kwargs) if IS_GPU else None,
                            "confidence": _confidence_rows(recorder, out, kwargs)}
@@ -592,6 +632,34 @@ def _instrument_model(model: Any) -> None:
 
     generate._viaexam_measured = True  # type: ignore[attr-defined]
     model.generate = generate
+
+
+@contextmanager
+def _same_every_time(by_chance: bool):
+    """Tokens drawn by chance are the same ones on another day: one sheet, one text, one mark."""
+    if not by_chance:
+        yield
+        return
+    with torch.random.fork_rng(devices=range(torch.cuda.device_count()) if IS_GPU else []):
+        torch.manual_seed(0)
+        yield
+
+
+def _add_rules(model: Any, kwargs: Dict[str, Any], attempt: Optional[rr.Attempt]) -> None:
+    """Stops a page that only repeats itself, and for a page read again what this attempt changes.
+    Chandra's generate_hf passes none of these on, so they are added to its call here."""
+    try:
+        from transformers import LogitsProcessorList, StoppingCriteriaList
+        if OCR_STOP_REPEATS and kwargs.get("input_ids") is not None:
+            kwargs["stopping_criteria"] = StoppingCriteriaList(
+                [*(kwargs.get("stopping_criteria") or []), rr.StopRepeats(int(kwargs["input_ids"].shape[1]))])
+        if attempt is not None and not attempt.tables:
+            kwargs["logits_processor"] = LogitsProcessorList(
+                [*(kwargs.get("logits_processor") or []), rr.NoTables(model.processor.tokenizer)])
+        if attempt is not None and attempt.temperature > 0:
+            kwargs.update(do_sample=True, temperature=attempt.temperature, top_p=0.95)
+    except Exception as e:
+        logger.warning(f"  OCR rules not applied: {e}")
 
 
 def _add_recorder(kwargs: Dict[str, Any], replace: Optional[Any] = None) -> Optional[Any]:
@@ -637,11 +705,6 @@ def _batch_counts(results: List[Any], stats: Optional[Dict[str, Any]]) -> List[i
     return [int(getattr(r, "token_count", 0) or 0) for r in results]
 
 
-def _cutoff(limit: int) -> int:
-    # Preserve the CPU's two-token retry margin.
-    return limit if IS_GPU else limit - 2
-
-
 def _confidence_rows(recorder: Optional[Any], out: Any, kwargs: Dict[str, Any]) -> Optional[List[Any]]:
     """Per page of the batch: (token ids, probability of each), or None. Never raises."""
     if recorder is None:
@@ -670,10 +733,10 @@ def _unsure_spans(raw: str, row: Optional[Any]) -> List[Tuple[int, int, float]]:
 # Batch OCR inference
 # ─────────────────────────────────────────────────────────────────────────────
 def _generate(images: List[Image.Image], max_tokens: int, pages: Optional[List[int]] = None,
-              reason: str = "read") -> List[Tuple[str, int, List[Tuple[int, int, float]]]]:
+              reason: str = "read", attempt: Optional[rr.Attempt] = None) -> List[Tuple[str, int, List[Tuple[int, int, float]]]]:
     """(raw output, tokens used, low-confidence spans of the raw output) per image, in
     mini-batches, one model call at a time. `pages` (page numbers) and `reason` only label the
-    batches in LangSmith."""
+    batches in LangSmith; `attempt`: what is different for pages read again."""
     batch = [BatchInputItem(image=img, prompt_type="ocr_layout") for img in images]
     pages = pages or list(range(1, len(images) + 1))
     out: List[Tuple[str, int, List[Tuple[int, int, float]]]] = []
@@ -695,7 +758,11 @@ def _generate(images: List[Image.Image], max_tokens: int, pages: Optional[List[i
                     t_gen = time.time()
                     ot.vram_mark()            # inside the lock: the peak is this batch's
                     _gen_stats.last = None
-                    sub_results = generate_hf(sub, _model, max_output_tokens=max_tokens)
+                    _gen_stats.attempt = attempt
+                    try:
+                        sub_results = generate_hf(sub, _model, max_output_tokens=max_tokens)
+                    finally:
+                        _gen_stats.attempt = None
                     peak = ot.vram_peak()
                     stats = getattr(_gen_stats, "last", None)
         except Exception as e:
@@ -720,7 +787,7 @@ def _trace_batch(sub: List[Any], results: List[Any], pages: List[int], b_idx: in
     when tracing is on — the pages (their sizes, never the pictures), the text read from each,
     output tokens, and the wait for the model."""
     tokens = _batch_counts(results, stats)
-    cut_off_pages = [p for p, t in zip(pages, tokens) if t >= _cutoff(max_tokens)]
+    cut_off_pages = [p for p, t in zip(pages, tokens) if t >= max_tokens]
     duration = t_end - t_gen
     logger.info("[doc %s] Batch %d/%d %s | pages %s | tokens per page %s | cut off %s"
                 " | wait %.2fs | generation %.2fs | %.1f tokens/s | peak VRAM %s",
@@ -775,9 +842,87 @@ def _upright_size(img: Image.Image) -> Tuple[int, int]:
     return w, h
 
 
+def _has_writing(img: Image.Image) -> bool:
+    """A second look at a page is_blank_page would skip: "Q.4" alone on a page is little ink, but a label."""
+    try:
+        return _page_ink(img).pen.pixels() >= rr.NO_PEN
+    except Exception as e:
+        logger.warning(f"  Could not look for writing on a page ({e}); it is read")
+        return True
+
+
+def _reading(raw: str, tokens: int, spans: List[Tuple[int, int, float]]) -> Dict[str, Any]:
+    """What one pass gave for a page. The piece it repeated at the end is left out when there is
+    writing before it; a page of empty cells only stays as it is, the evaluator knows it by them."""
+    stuck = rr.repeats(raw)
+    if stuck:
+        short = rr.without_repeats(raw)
+        if rr.letters(parse_markdown(short)):
+            raw, spans = short, [s for s in spans if s[1] <= len(short)]
+    return {"markdown": parse_markdown(layout.readable(raw)) if raw else "", "raw": raw, "unsure": spans,
+            "truncated": stuck or tokens >= OCR_MAX_OUTPUT_TOKENS}
+
+
+def _read_again(images: List[Image.Image], conditioned: List[Tuple[Image.Image, float]],
+                pages: List[Dict[str, Any]], first: Dict[int, str]) -> None:
+    """Finds the pages Chandra could not read and reads them again, each time with something changed,
+    keeping the best reading. One that has more than a word or two on it and stays unread is marked, for
+    a teacher. `first`: page index → raw output of the first pass."""
+    def handwriting(which: List[int]) -> Dict[int, rr.Pen]:
+        return dict(zip(which, _io_executor.map(lambda i: _page_ink(images[i]).pen, which)))
+
+    def written(i: int) -> int:
+        return rr.letters(pages[i]["markdown"])
+
+    # Measured only where it can matter: no page seen holds 160,000 pixels of handwriting.
+    unclear = [i for i, raw in first.items() if rr.repeats(raw) or written(i) < 400]
+    pen = handwriting(unclear)
+    per_letter = rr.PEN_PER_LETTER
+    if any(written(i) and rr.problem(first[i], pages[i]["markdown"], pen[i]) for i in unclear):
+        read = sorted((i for i in first if written(i) >= 100 and not rr.repeats(first[i])), key=written)[-5:]
+        pen.update(handwriting([i for i in read if i not in pen]))
+        per_letter = rr.most_pen_per_letter([(first[i], pages[i]["markdown"], pen[i]) for i in read])
+
+    waiting: Dict[int, str] = {}
+    for i in unclear:
+        why = rr.problem(first[i], pages[i]["markdown"], pen[i], per_letter)
+        if why:
+            waiting[i] = why
+            pages[i]["unread"] = pen[i].pixels(rr.drawings(first[i])) >= rr.LITTLE_PEN
+        elif rr.repeats(first[i]):
+            pages[i]["truncated"] = False        # all the writing is there; only the repeats were cut off
+
+    without_lines: Dict[int, Image.Image] = {}
+    for number, attempt in enumerate(rr.ATTEMPTS[:OCR_REREADS], start=1):
+        todo = [i for i in waiting if number == 1 or pages[i]["unread"]]
+        if not todo:
+            break
+        logger.warning("[doc %s] Reading again (%d/%d, %s): %s", ot.current_document_id(), number, OCR_REREADS,
+                       attempt.name, "; ".join(f"page {i + 1}, {waiting[i]}" for i in todo))
+        if attempt.clean:
+            new = [i for i in todo if i not in without_lines]
+            without_lines.update(zip(new, _io_executor.map(lambda i: _enhanced(_page_ink(images[i]).without_lines()), new)))
+        outputs = _generate([without_lines[i] if attempt.clean else conditioned[i][0] for i in todo], OCR_MAX_OUTPUT_TOKENS,
+                            pages=[i + 1 for i in todo], reason=f"re-read, {attempt.name}", attempt=attempt)
+        for i, (raw, tokens, spans) in zip(todo, outputs):
+            page, reading = pages[i], _reading(raw, tokens, spans)
+            page["retried"] = True
+            why = rr.problem(raw, reading["markdown"], pen[i], per_letter)
+            if not why or rr.letters(reading["markdown"]) > 1.2 * written(i):
+                page.update(reading)
+            if why:
+                waiting[i] = why
+                continue
+            page["unread"] = False
+            if rr.repeats(raw):
+                page["truncated"] = False
+            del waiting[i]
+            logger.info("[doc %s] Page %d was read this time (%s)", ot.current_document_id(), i + 1, attempt.name)
+
+
 def run_batch_ocr(images: List[Image.Image]) -> List[Dict[str, Any]]:
     """
-    OCR every page → [{markdown, raw, unsure, upright_size, blank, rotation, retried, truncated}]
+    OCR every page → [{markdown, raw, unsure, upright_size, blank, rotation, retried, truncated, unread}]
     in page order (raw: the model's layout HTML; unsure: its low-confidence spans).
 
     Pipeline:
@@ -785,7 +930,7 @@ def run_batch_ocr(images: List[Image.Image]) -> List[Dict[str, Any]]:
       2. Blank pages skipped
       3. Chandra OCR-2 forward pass under torch.inference_mode()
       4. Parse Markdown and flag pages that may have been cut off
-      5. CPU only: retry cut-off or empty pages
+      5. Pages it could not read: read again with something changed (OCR_REREADS), or marked "unread"
     """
     if _model is None:
         load_model()
@@ -801,12 +946,12 @@ def run_batch_ocr(images: List[Image.Image]) -> List[Dict[str, Any]]:
         span.end(outputs={"rotated": {str(i + 1): rot for i, (_, rot) in enumerate(conditioned) if rot}})
     pages: List[Dict[str, Any]] = [
         {"markdown": "", "raw": "", "unsure": [], "upright_size": _upright_size(original),
-         "blank": False, "rotation": rot, "retried": False, "truncated": False}
+         "blank": False, "rotation": rot, "retried": False, "truncated": False, "unread": False}
         for original, (_, rot) in zip(images, conditioned)
     ]
     todo = []
     for idx, (img, _) in enumerate(conditioned):
-        if is_blank_page(img):
+        if is_blank_page(img) and not _has_writing(images[idx]):
             pages[idx]["blank"] = True
             logger.info(f"  ⬜ Page {idx + 1} is blank — skipped")
         else:
@@ -815,33 +960,13 @@ def run_batch_ocr(images: List[Image.Image]) -> List[Dict[str, Any]]:
         return pages
 
     outputs = _generate([conditioned[i][0] for i in todo], OCR_MAX_OUTPUT_TOKENS, pages=[i + 1 for i in todo])
-    cutoff = _cutoff(OCR_MAX_OUTPUT_TOKENS)
     for idx, (raw, tokens, spans) in zip(todo, outputs):
-        pages[idx].update(markdown=parse_markdown(raw) if raw else "", raw=raw, unsure=spans)
-        pages[idx]["truncated"] = tokens >= cutoff
-
-    if IS_GPU:
-        # Return partial text and flags even if an old environment still sets a retry budget.
-        return pages
-
-    # Second chances, one page at a time (rare, so no batching needed).
-    for idx in todo:
-        page = pages[idx]
-        if page["truncated"] and OCR_MAX_OUTPUT_TOKENS_RETRY > OCR_MAX_OUTPUT_TOKENS:
-            logger.warning(f"  ✂️  Page {idx + 1} hit the {OCR_MAX_OUTPUT_TOKENS}-token limit — reading it again")
-            raw, tokens, spans = _generate([conditioned[idx][0]], OCR_MAX_OUTPUT_TOKENS_RETRY, pages=[idx + 1],
-                                           reason="re-read cut-off page")[0]
-            if raw:
-                page.update(markdown=parse_markdown(raw), raw=raw, unsure=spans)
-                page["truncated"] = tokens >= OCR_MAX_OUTPUT_TOKENS_RETRY - 2
-            page["retried"] = True
-        elif len(page["markdown"].strip()) < 5:
-            logger.warning(f"  🔁 Page {idx + 1} came back empty — reading it again without contrast boost")
-            plain, _ = _preprocess_single(images[idx], OCR_MAX_DIM, enhance=False)
-            raw, _, spans = _generate([plain], OCR_MAX_OUTPUT_TOKENS, pages=[idx + 1], reason="re-read empty page")[0]
-            if raw:
-                page.update(markdown=parse_markdown(raw), raw=raw, unsure=spans)
-            page["retried"] = True
+        pages[idx].update(_reading(raw, tokens, spans))
+    try:
+        _read_again(images, conditioned, pages, {idx: raw for idx, (raw, _, _) in zip(todo, outputs)})
+    except Exception as e:
+        # What was read so far is not lost with it.
+        logger.error(f"  Pages could not be read again ({type(e).__name__}: {e}); the best reading so far is returned", exc_info=True)
     return pages
 
 
@@ -957,8 +1082,9 @@ class PageOCR(BaseModel):
     confidence: float = 1.0
     blank:      bool = False
     rotation:   float = 0.0     # degrees the page was turned to straighten it
-    retried:    bool = False    # read a second time (cut off, or empty the first time)
-    truncated:  bool = False    # still longer than the token budget: the end may be missing
+    retried:    bool = False    # read again, because the first pass could not read it
+    truncated:  bool = False    # not read to the end: over the token budget, or stuck repeating itself
+    unread:     bool = False    # has writing that could not be read, also not when read again: for a teacher
     width:      int = 0         # the upright page in pixels, as rendered / photographed
     height:     int = 0
     # Layout blocks in reading order (ocr_layout.Block.to_dict): kind, label, bbox (0–1000 on the
@@ -1040,7 +1166,8 @@ async def health():
         },
         **ram_info,
         "ocr_batch_size":  OCR_BATCH_SIZE,
-        "page": {"max_side_px": OCR_MAX_DIM, "max_tokens": OCR_MAX_OUTPUT_TOKENS, "pdf_dpi": OCR_PDF_DPI, "deskew": OCR_DESKEW},
+        "page": {"max_side_px": OCR_MAX_DIM, "max_tokens": OCR_MAX_OUTPUT_TOKENS, "pdf_dpi": OCR_PDF_DPI, "deskew": OCR_DESKEW,
+                 "rereads": OCR_REREADS, "stop_repeats": OCR_STOP_REPEATS},
         "documents": dict(_inflight),
         "model_loaded":    _model is not None,
         "langsmith":       lst.status(),
@@ -1060,7 +1187,7 @@ async def telemetry_documents(limit: int = 50):
                    "device": "cuda" if IS_GPU else "cpu", "device_setting": OCR_DEVICE,
                    "model_loaded": _model is not None,
                    "batch_size": OCR_BATCH_SIZE, "max_side_px": OCR_MAX_DIM, "max_tokens_per_page": OCR_MAX_OUTPUT_TOKENS,
-                   "retry_max_tokens": OCR_MAX_OUTPUT_TOKENS_RETRY, "pdf_dpi": OCR_PDF_DPI, "max_pages": OCR_MAX_PAGES,
+                   "retry_max_tokens": OCR_MAX_OUTPUT_TOKENS if OCR_REREADS else 0, "pdf_dpi": OCR_PDF_DPI, "max_pages": OCR_MAX_PAGES,
                    "documents": dict(_inflight), "gpu_cost_per_hour": ot.GPU_COST_PER_HOUR,
                    "langsmith": lst.status()},
         "memory": ot.memory(),
@@ -1159,13 +1286,20 @@ async def _read_document(file: UploadFile, request: Optional[Request] = None) ->
             conf = 1.0 if res["blank"] else compute_page_confidence(md)
             if not res["blank"]:
                 confidences.append(conf)
-            if res["truncated"]:
+            if res.get("unread"):
+                warnings_out.append(f"Page {idx + 1} has writing that could not be read"
+                                    f"{', also not when it was read again' if res['retried'] else ''}. "
+                                    f"A teacher has to check this page.")
+            elif res["truncated"]:
                 warnings_out.append(f"Page {idx + 1} is very long; its end may be missing.")
             if not res["blank"] and not md.strip():
                 warnings_out.append(f"Page {idx + 1}: no text could be read.")
+            elif not res["blank"] and conf == 0 and _empty_table_output(md):
+                warnings_out.append(f"Page {idx + 1} contains only empty OCR table cells. Check the scan.")
             size = res.get("upright_size") or images[idx].size
             pages.append(PageOCR(page=idx + 1, markdown=md, confidence=conf, blank=res["blank"],
                                  rotation=res["rotation"], retried=res["retried"], truncated=res["truncated"],
+                                 unread=res.get("unread", False),
                                  width=int(size[0]), height=int(size[1]), blocks=_blocks(res, idx + 1)))
             ocr_log.page(ot.current_document_id(), pages[-1])
 

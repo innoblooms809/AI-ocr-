@@ -61,6 +61,8 @@ def page(doc_id, pg):
             flags.append("retried")
         if pg.truncated:
             flags.append("TRUNCATED - check end of page")
+        if pg.unread:
+            flags.append("NOT READ - a teacher has to check it")
         unsure = [w for block in pg.blocks for w in block.get("unsure") or []]
         details = ""
         if SHOW_TEXT and pg.markdown.strip():

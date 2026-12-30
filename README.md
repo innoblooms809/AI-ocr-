@@ -16,6 +16,8 @@ AI-OCR/
 ├── ocr_server.py                  # Main OCR server (Chandra OCR-2)
 ├── ocr_layout.py                  # Layout blocks of each page (viaexam.ocr/v1)
 ├── ocr_confidence.py              # Which words the model guessed (token probabilities)
+├── ocr_reread.py                  # Pages Chandra could not read: found, and read again with something changed
+├── check_pages.py                 # Tries lost pages in every way, on the GPU machine
 ├── run_production.py              # Production launcher (uvicorn, 1 worker)
 ├── run_production.ps1             # Windows launcher (sets Intel MKL/OMP env vars)
 │
@@ -43,6 +45,7 @@ AI-OCR/
 ├── tests/
 │   ├── test_ocr_server.py
 │   ├── test_ocr_layout.py
+│   ├── test_ocr_reread.py
 │   └── test_model_inference.py
 │
 ├── requirements.txt
@@ -133,8 +136,9 @@ Check that it is up:
 The console and `logs/ocr_server.log` show document IDs, batch page numbers, output
 tokens per page, wait time, generation time, speed and peak GPU memory when available.
 The page entries show the final text sent to the evaluator, uncertain words, confidence
-and flags for blank, retried or truncated pages. The page entries appear once all batches
-and any CPU retries have finished.
+and flags for blank, truncated, retried or unread pages. At the token limit the server returns
+the partial text with `truncated=true`. Empty results produce a warning. The page entries appear
+once all batches have finished.
 
 Follow the file from this project folder on Linux with `tail -F logs/ocr_server.log`.
 Search for the same backend run ID as the evaluator when the caller supplies
@@ -149,6 +153,35 @@ Search for the same backend run ID as the evaluator when the caller supplies
 Keep these files private. For normal use set `OCR_LOG_TEXT=false` to omit student writing.
 Use `OCR_LOG_SAVE=false` for console only. Process environment settings take priority over
 the tracked `.env`. These switches are independent of OCR telemetry and LangSmith.
+
+## Pages Chandra could not read
+
+On some ruled booklet pages Chandra writes one big empty table, cell after cell up to the token
+limit, and none of the student's answers. It always takes its likeliest token, so reading the same
+picture again gives the same empty table. The server (`ocr_reread.py`) does this instead:
+
+1. A page that only repeats itself is stopped after about 350 tokens.
+2. The handwriting on the page (dark pen or pencil, not the printed lines) is compared with the
+   letters that were read. Too few letters: the page was not read.
+3. Such a page is read again, each time with something changed: without its printed lines, then with
+   no table allowed, then both with temperature 0.4. The first good reading is kept. `retried` is true.
+4. A page that still has writing nobody read gets `unread=true` and a warning. The evaluator then sends
+   the answers that may be on it to a teacher, and does not simply count them as unanswered.
+
+| Setting | Effect after restarting the server |
+| --- | --- |
+| `OCR_REREADS=3` | How often such a page is read again. `0`: never, it is only marked `unread`. `OCR_CPU_REREADS` and `OCR_GPU_REREADS` set it for one device |
+| `OCR_STOP_REPEATS=true` | Stops a page that only repeats itself. `false`: it goes on to the token limit |
+
+To see what each way of reading gives for pages that were lost, run this on the GPU machine. It
+loads Chandra itself, so stop the server first or make sure the GPU has room for a second copy:
+
+```powershell
+.\venv\Scripts\python.exe check_pages.py "D:\sheets\answer-sheet.pdf" --pages 2-8
+```
+
+It prints a table and saves the texts and pictures in `logs/check-pages` (not tracked by Git). They
+are students' work: keep them private.
 
 ## 🔗 Example Request
 
@@ -168,7 +201,7 @@ If `INTERNAL_API_TOKEN` is set, also send `-H "X-Internal-Token: <token>"`.
 Each entry of `pages` also has the page's **layout blocks**, in reading order (built by `ocr_layout.py`):
 
 ```json
-{"page": 2, "width": 1654, "height": 2339, "truncated": false, "blocks": [
+{"page": 2, "width": 1654, "height": 2339, "truncated": false, "retried": false, "unread": false, "blocks": [
   {"kind": "text", "label": "Text", "bbox": [70, 100, 930, 160],
    "text": "Q19) b) i) R = E/I − r = $2/0.5 - 3 = 4\\,\\Omega$",
    "unsure": [{"text": "2/0.5", "p": 0.31}]},
@@ -190,5 +223,5 @@ The AI evaluator takes this whole response as `studentOcr` (`/v1/evaluate`) or `
 ## 🧪 Tests
 
 ```powershell
-.\venv\Scripts\python.exe -m pytest tests/test_ocr_server.py tests/test_ocr_layout.py
+.\venv\Scripts\python.exe -m pytest tests
 ```
