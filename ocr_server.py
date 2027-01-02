@@ -29,6 +29,8 @@ What a page goes through:
 Production guards: INTERNAL_API_TOKEN (X-Internal-Token header), at most
 OCR_MAX_CONCURRENT documents at once and OCR_MAX_WAITING queued (else 503 +
 Retry-After), size / page limits, GET /health (live) and GET /ready (model loaded).
+POST /v1/cancel stops a document that is being read or waits, and so does its caller
+hanging up: the model ends at its next token and the next document starts (cancellation.py).
 
 Run (dev):
     .\\venv\\Scripts\\python.exe -m uvicorn ocr_server:app --host 0.0.0.0 --port 8000
@@ -49,9 +51,9 @@ import json
 import threading
 import unicodedata
 import warnings
-from typing import List, Dict, Any, Optional, Tuple
+from typing import List, Dict, Any, Callable, Iterable, Optional, Tuple
 from contextlib import asynccontextmanager, contextmanager
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 
 
 def _load_local_env(path: str) -> None:
@@ -132,6 +134,8 @@ import ocr_layout as layout  # noqa: E402
 import ocr_confidence as oc  # noqa: E402
 # The pages Chandra could not read: how they are recognised, and what is changed to read them again.
 import ocr_reread as rr  # noqa: E402
+# Stopping a document: POST /v1/cancel, or its caller hangs up.
+import cancellation  # noqa: E402
 
 # ─── Suppress noisy warnings ──────────────────────────────────────────────────
 warnings.filterwarnings("ignore", message=".*processor_kwargs.*")
@@ -208,6 +212,20 @@ _model_error: str = ""
 
 # Shared executor for PDF rasterization + image preprocessing
 _io_executor = ThreadPoolExecutor(max_workers=IO_WORKERS, thread_name_prefix="ocr-io")
+
+
+def _on_io_threads(fn: Callable[[Any], Any], items: Iterable[Any]) -> List[Any]:
+    """fn of every item, on the shared I/O threads, in order. When the document is stopped, the items
+    not started yet are dropped, so the threads are free for the next one."""
+    futures = [_io_executor.submit(fn, item) for item in items]
+    try:
+        while wait(futures, timeout=cancellation.LOOK_EVERY_S).not_done:
+            cancellation.check()
+        return [f.result() for f in futures]
+    finally:
+        for f in futures:
+            f.cancel()          # does nothing to one that has started
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Model paths
@@ -413,8 +431,7 @@ def preprocess_images_parallel(images: List[Image.Image], enhance: bool = True) 
     Preprocess all pages in parallel using the I/O thread pool.
     Exploits the second NUMA socket's cores while PyTorch GEMM runs on the first.
     """
-    futures = [_io_executor.submit(_preprocess_single, img, OCR_MAX_DIM, enhance) for img in images]
-    return [f.result() for f in futures]
+    return _on_io_threads(lambda img: _preprocess_single(img, OCR_MAX_DIM, enhance), images)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -444,11 +461,7 @@ def pdf_to_images(file_bytes: bytes, dpi: int = OCR_PDF_DPI) -> List[Image.Image
     """
     n_pages = pdf_page_count(file_bytes)
     logger.info(f"  📄 Rasterizing {n_pages}-page PDF at {dpi} DPI in parallel…")
-    futures = [
-        _io_executor.submit(_render_page, file_bytes, i, dpi)
-        for i in range(n_pages)
-    ]
-    images = [f.result() for f in futures]
+    images = _on_io_threads(lambda i: _render_page(file_bytes, i, dpi), range(n_pages))
     for i, img in enumerate(images):
         logger.info(f"  PDF page {i+1}/{n_pages} → {img.size}")
     return images
@@ -540,6 +553,7 @@ def load_model() -> None:
         # Attach processor to model so chandra generate_hf can find it
         model.processor = processor
         _instrument_model(model)      # input tokens + first-token time of every call (Chandra reports neither)
+        logger.info(f"Stopping a document: {cancellation.watch_layers(model)} model layers look for it")
         _model, _processor = model, processor
 
     try:
@@ -618,13 +632,13 @@ def _instrument_model(model: Any) -> None:
         recorder = _add_recorder(kwargs)
         with _same_every_time(bool(kwargs.get("do_sample"))):
             try:
-                out = original(*args, **kwargs)
+                out = cancellation.generate(original, *args, **kwargs)
             except ValueError as e:
                 if "streamer" not in str(e) or kwargs.get("streamer") is not clock:
                     raise
                 kwargs.pop("streamer")             # a transformers build that refuses a streamer here
                 recorder = _add_recorder(kwargs, replace=recorder)
-                out = original(*args, **kwargs)
+                out = cancellation.generate(original, *args, **kwargs)
         _gen_stats.last = {"rows": rows, "started": t0, "first": clock.first,
                            "output_counts": _gpu_output_counts(out, kwargs) if IS_GPU else None,
                            "confidence": _confidence_rows(recorder, out, kwargs)}
@@ -742,6 +756,7 @@ def _generate(images: List[Image.Image], max_tokens: int, pages: Optional[List[i
     out: List[Tuple[str, int, List[Tuple[int, int, float]]]] = []
     total_batches = (len(batch) + OCR_BATCH_SIZE - 1) // OCR_BATCH_SIZE
     for i in range(0, len(batch), OCR_BATCH_SIZE):
+        cancellation.check()
         sub = batch[i : i + OCR_BATCH_SIZE]
         b_idx = i // OCR_BATCH_SIZE + 1
         logger.info("[doc %s] OCR batch %d/%d | %s | pages %s | limit %d tokens per page",
@@ -754,7 +769,7 @@ def _generate(images: List[Image.Image], max_tokens: int, pages: Optional[List[i
         try:
             # torch.inference_mode() = no_grad + no autograd version tracking → fastest CPU path
             with torch.inference_mode():
-                with _ocr_model_lock:
+                with cancellation.hold(_ocr_model_lock):
                     t_gen = time.time()
                     ot.vram_mark()            # inside the lock: the peak is this batch's
                     _gen_stats.last = None
@@ -765,7 +780,7 @@ def _generate(images: List[Image.Image], max_tokens: int, pages: Optional[List[i
                         _gen_stats.attempt = None
                     peak = ot.vram_peak()
                     stats = getattr(_gen_stats, "last", None)
-        except Exception as e:
+        except (Exception, cancellation.Canceled) as e:
             error = f"{type(e).__name__}: {e}"
             raise
         finally:
@@ -791,7 +806,8 @@ def _trace_batch(sub: List[Any], results: List[Any], pages: List[int], b_idx: in
     duration = t_end - t_gen
     logger.info("[doc %s] Batch %d/%d %s | pages %s | tokens per page %s | cut off %s"
                 " | wait %.2fs | generation %.2fs | %.1f tokens/s | peak VRAM %s",
-                ot.current_document_id(), b_idx, total, "failed" if error else "done",
+                ot.current_document_id(), b_idx, total,
+                "done" if not error else "stopped" if cancellation.stopped() else "failed",
                 pages, tokens, cut_off_pages, t_gen - t_wait, duration,
                 sum(tokens) / duration if duration > 0 else 0,
                 f"{vram_peak_mb:.1f} MB" if vram_peak_mb is not None else "unavailable")
@@ -869,7 +885,7 @@ def _read_again(images: List[Image.Image], conditioned: List[Tuple[Image.Image, 
     keeping the best reading. One that has more than a word or two on it and stays unread is marked, for
     a teacher. `first`: page index → raw output of the first pass."""
     def handwriting(which: List[int]) -> Dict[int, rr.Pen]:
-        return dict(zip(which, _io_executor.map(lambda i: _page_ink(images[i]).pen, which)))
+        return dict(zip(which, _on_io_threads(lambda i: _page_ink(images[i]).pen, which)))
 
     def written(i: int) -> int:
         return rr.letters(pages[i]["markdown"])
@@ -901,7 +917,7 @@ def _read_again(images: List[Image.Image], conditioned: List[Tuple[Image.Image, 
                        attempt.name, "; ".join(f"page {i + 1}, {waiting[i]}" for i in todo))
         if attempt.clean:
             new = [i for i in todo if i not in without_lines]
-            without_lines.update(zip(new, _io_executor.map(lambda i: _enhanced(_page_ink(images[i]).without_lines()), new)))
+            without_lines.update(zip(new, _on_io_threads(lambda i: _enhanced(_page_ink(images[i]).without_lines()), new)))
         outputs = _generate([without_lines[i] if attempt.clean else conditioned[i][0] for i in todo], OCR_MAX_OUTPUT_TOKENS,
                             pages=[i + 1 for i in todo], reason=f"re-read, {attempt.name}", attempt=attempt)
         for i, (raw, tokens, spans) in zip(todo, outputs):
@@ -951,6 +967,7 @@ def run_batch_ocr(images: List[Image.Image]) -> List[Dict[str, Any]]:
     ]
     todo = []
     for idx, (img, _) in enumerate(conditioned):
+        cancellation.check()
         if is_blank_page(img) and not _has_writing(images[idx]):
             pages[idx]["blank"] = True
             logger.info(f"  ⬜ Page {idx + 1} is blank — skipped")
@@ -973,9 +990,9 @@ def run_batch_ocr(images: List[Image.Image]) -> List[Dict[str, Any]]:
 # ─────────────────────────────────────────────────────────────────────────────
 # Back-pressure
 # ─────────────────────────────────────────────────────────────────────────────
-_doc_slots = threading.BoundedSemaphore(OCR_MAX_CONCURRENT)
+_doc_slots = cancellation.Line(OCR_MAX_CONCURRENT)
 _inflight_lock = threading.Lock()
-_inflight = {"running": 0, "waiting": 0, "served": 0, "rejected": 0}
+_inflight = {"running": 0, "waiting": 0, "served": 0, "stopped": 0, "rejected": 0}
 
 
 class ServiceBusy(Exception):
@@ -983,26 +1000,32 @@ class ServiceBusy(Exception):
 
 
 def _in_slot(fn):
-    with _doc_slots:
-        with _inflight_lock:
-            _inflight["waiting"] -= 1
-            _inflight["running"] += 1
-        try:
-            return fn()
-        finally:
+    place, outcome = "waiting", "served"
+    try:
+        with _doc_slots.turn():
             with _inflight_lock:
-                _inflight["running"] -= 1
-                _inflight["served"] += 1
+                _inflight["waiting"] -= 1
+                _inflight["running"] += 1
+            place = "running"
+            return fn()
+    except cancellation.Canceled:
+        outcome = "stopped"          # while it ran, or it left the line without a turn
+        raise
+    finally:
+        with _inflight_lock:
+            _inflight[place] -= 1
+            _inflight[outcome] += 1
 
 
 async def run_document(fn):
-    """Runs one document's OCR in a worker thread when a slot frees; ServiceBusy when full."""
+    """Runs one document's OCR in a worker thread when a slot frees; ServiceBusy when full,
+    RequestCanceled when it was stopped while it waited or ran."""
     with _inflight_lock:
         if _inflight["running"] + _inflight["waiting"] >= OCR_MAX_CONCURRENT + OCR_MAX_WAITING:
             _inflight["rejected"] += 1
             raise ServiceBusy()
         _inflight["waiting"] += 1
-    return await run_in_threadpool(_in_slot, fn)
+    return await cancellation.in_thread(_in_slot, fn)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1071,6 +1094,10 @@ async def busy_handler(_request: Request, _exc: ServiceBusy):
         "status": "error", "error": "busy",
         "message": f"{_inflight['running']} document(s) being read and {_inflight['waiting']} waiting; try again shortly.",
     })
+
+
+# Outermost, so after the other middlewares: it notices when a document's caller hangs up.
+cancellation.add_to(app, {"/v1/ocr", "/ocrOutput"}, logger)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1345,14 +1372,18 @@ async def _read_document(file: UploadFile, request: Optional[Request] = None) ->
             logger.info("[doc %s] Received %r | %d bytes | backend run %s | %s | batch size %d | %d DPI",
                         doc["id"], file.filename, len(file_bytes), ocr_log.safe(doc["backend_run_id"] or "-"),
                         "GPU" if IS_GPU else "CPU", OCR_BATCH_SIZE, OCR_PDF_DPI)
-            result = await run_document(_sync_process)
+            try:
+                result = await run_document(_sync_process)
+            except cancellation.RequestCanceled as e:
+                logger.info("[doc %s] Stopped after %.1fs: %s", doc["id"], time.time() - start, e)
+                raise
             trace.end(outputs={
                 "pages": result.total_pages, "average_confidence": result.average_confidence,
                 "characters": len(result.combined_markdown), "warnings": result.warnings,
                 "seconds": result.processing_time_seconds, "combined_markdown": result.combined_markdown,
             })
             return result
-    except (HTTPException, ServiceBusy):
+    except (HTTPException, ServiceBusy, cancellation.RequestCanceled):
         raise
     except Exception as e:
         logger.error(f"❌ OCR failed: {e}", exc_info=True)

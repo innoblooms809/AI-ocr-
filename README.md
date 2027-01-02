@@ -17,6 +17,7 @@ AI-OCR/
 ├── ocr_layout.py                  # Layout blocks of each page (viaexam.ocr/v1)
 ├── ocr_confidence.py              # Which words the model guessed (token probabilities)
 ├── ocr_reread.py                  # Pages Chandra could not read: found, and read again with something changed
+├── cancellation.py                # Ends a stopped request, so the GPU is free for the next one at once
 ├── check_pages.py                 # Tries lost pages in every way, on the GPU machine
 ├── run_production.py              # Production launcher (uvicorn, 1 worker)
 ├── run_production.ps1             # Windows launcher (sets Intel MKL/OMP env vars)
@@ -46,6 +47,7 @@ AI-OCR/
 │   ├── test_ocr_server.py
 │   ├── test_ocr_layout.py
 │   ├── test_ocr_reread.py
+│   ├── test_cancellation.py
 │   └── test_model_inference.py
 │
 ├── requirements.txt
@@ -191,6 +193,29 @@ curl -X POST "http://localhost:8000/v1/ocr" \
 ```
 
 If `INTERNAL_API_TOKEN` is set, also send `-H "X-Internal-Token: <token>"`.
+
+## Stopping a document
+
+A request to `/v1/ocr` or `/ocrOutput` can be stopped while it waits or runs. The model ends at its next
+token, nothing of the document is kept, and the next document starts at once. The ViaExam backend does
+this when a teacher presses **Stop** (`cancellation.py`, the same file as in the AI evaluator).
+
+- **By its id.** Send `X-Cancel-Id` (or `X-Trace-Run-Id`) with the request, then:
+
+  ```bash
+  curl -X POST "http://localhost:8000/v1/cancel" \
+    -H "Content-Type: application/json" \
+    -d '{"run_id": "<the id you sent>"}'
+  ```
+
+  It answers when the work is over, after 8 seconds at the latest:
+  `{"status": "success", "run_id": "…", "found": 1, "stopped": true}`. `found` is how many requests
+  with this id were here. `stopped` is false while one of them is still ending. A request with this id
+  that arrives in the next 10 minutes is refused, because it may still have been on its way.
+- **By hanging up.** A request also ends when its caller closes the connection.
+
+The stopped request gets HTTP 499 with `"error": "canceled"`. When `INTERNAL_API_TOKEN` is set,
+`/v1/cancel` needs the `X-Internal-Token` header like the other calls.
 
 ---
 

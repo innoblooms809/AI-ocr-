@@ -31,6 +31,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Deque, Dict, Iterator, List, Optional
 
+from cancellation import RequestCanceled
+
 logger = logging.getLogger("ocr_server.telemetry")
 
 KEEP = max(1, int(os.getenv("OCR_TELEMETRY_KEEP", "200")))
@@ -88,7 +90,7 @@ def document(filename: str, size: int, pdf: bool, thread_id: str = "", backend_r
         yield doc
         doc["status"] = "ok"
     except BaseException as e:
-        doc["status"] = "failed"
+        doc["status"] = "canceled" if isinstance(e, RequestCanceled) else "failed"
         doc["error"] = f"{type(e).__name__}: {e}"[:300]
         raise
     finally:
